@@ -127,6 +127,17 @@ const [resetMessage, setResetMessage] = useState("");
     setSubmitting(false);
   }
 
+  // Logout
+async function handleLogout() {
+  setError("");
+
+  const { error } = await supabase.auth.signOut();
+
+  if (error) {
+    setError(error.message);
+  }
+}
+
   // 4. Logout
   async function handlePasswordSetupEmail() {
   setError("");
