@@ -1,10 +1,8 @@
-
-import { useState } from "react";
+import { supabase } from "./lib/supabaseClient";
+import { useEffect, useState } from "react";
 import {
-  MessageSquare,
 Filter,
 Globe,
-Mail,
 ArrowRight,
   LayoutDashboard,
   PhoneCall,
@@ -22,24 +20,12 @@ ArrowRight,
   Search,
   Bell,
   Plus,
-  MapPin,
   Star,
   Clock3,
   ArrowUpRight,
   CheckCircle2,
   CircleAlert,
-  CalendarDays,
 } from "lucide-react";
-
-import {
-  ResponsiveContainer,
-  AreaChart,
-  Area,
-  CartesianGrid,
-  XAxis,
-  YAxis,
-  Tooltip,
-} from "recharts";
 
 import "./App.css";
 
@@ -58,68 +44,203 @@ const navigation = [
   { name: "Reports", icon: ChartNoAxesCombined },
 ];
 
-const metrics = [
-  { title: "Total Businesses", value: "128", detail: "Across 6 industries", icon: Building2 },
-  { title: "Total Contacts", value: "196", detail: "Decision-makers included", icon: Users },
-  { title: "New Prospects", value: "24", detail: "Added this month", icon: Plus },
-  { title: "Qualified Opportunities", value: "18", detail: "Ready for discovery", icon: CheckCircle2 },
-  { title: "Calls Today", value: "32", detail: "Across the sales team", icon: PhoneCall },
-  { title: "Follow-ups Due", value: "12", detail: "Today and overdue", icon: Clock3 },
-];
+function displayHubSpotValue(value, fallback = "Not set") {
+  if (value === null || value === undefined || value === "") return fallback;
+  if (Array.isArray(value)) return value.map((item) => displayHubSpotValue(item, "")).filter(Boolean).join(", ");
+  return String(value)
+    .replace(/[_-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
 
-const revenueData = [
-  { month: "Jun", revenue: 45000 },
-  { month: "Jul", revenue: 62000 },
-  { month: "Aug", revenue: 58000 },
-  { month: "Sep", revenue: 85000 },
-  { month: "Oct", revenue: 105000 },
-  { month: "Nov", revenue: 128000 },
-];
+function splitHubSpotMultiValue(value) {
+  if (!value) return [];
+  if (Array.isArray(value)) return value.map((item) => String(item).trim()).filter(Boolean);
+  return String(value)
+    .split(/[;,]/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
 
-const industries = [
-  { name: "Healthcare", count: 38 },
-  { name: "Education", count: 26 },
-  { name: "Interior Design", count: 22 },
-  { name: "Restaurants & Cafés", count: 18 },
-  { name: "Beauty & Wellness", count: 14 },
-  { name: "Real Estate", count: 10 },
-];
+function mapHubSpotCompany(record) {
+  const properties = record?.properties || {};
+  const priorityRaw = String(properties.prospect_priority || "").toLowerCase();
+  const priority = ["high", "medium", "low"].includes(priorityRaw)
+    ? priorityRaw.charAt(0).toUpperCase() + priorityRaw.slice(1)
+    : "Unassigned";
+  const location = [properties.city, properties.state, properties.country]
+    .filter(Boolean)
+    .join(", ");
 
-const activities = [
-  { company: "ABC Dental Clinic", action: "Call completed", owner: "Prasad", time: "10:30 AM", status: "Completed" },
-  { company: "Urban Skin Studio", action: "Follow-up required", owner: "Prasad", time: "11:00 AM", status: "Pending" },
-  { company: "Bright Academy", action: "Meeting scheduled", owner: "Shivam", time: "12:30 PM", status: "Scheduled" },
-  { company: "Studio Forma", action: "Proposal sent", owner: "Vedant", time: "02:15 PM", status: "Completed" },
-];
+  return {
+    id: record.pb_id || String(record.id),
+    pbId: record.pb_id || "",
+    hubspotId: String(record.id || ""),
+    name: properties.name || "Unnamed company",
+    industry: displayHubSpotValue(properties.industry_name || properties.industry, "Unassigned"),
+    subIndustry: displayHubSpotValue(properties.pinbirds_sub_industry, "Not assigned"),
+    city: location || "Not set",
+    website: properties.website || properties.domain || "Not set",
+    phone: properties.phone || "Not set",
+    rating: "Not connected",
+    reviews: "—",
+    priority,
+    status: displayHubSpotValue(properties.hs_lead_status || properties.lifecyclestage, "Not set"),
+    contact: {
+      name: "Contacts are not included in this sync",
+      title: "",
+      phone: "Not set",
+      email: "Not set",
+    },
+    services: splitHubSpotMultiValue(properties.services_interested).map((item) => displayHubSpotValue(item)),
+    instagram: "Not connected",
+    followers: "—",
+    lastPost: "—",
+    research: "Company details are synchronized from HubSpot. Contact associations and Google Business research are not yet connected.",
+  };
+}
+
+let hubSpotSyncCache = null;
+let hubSpotSyncPromise = null;
+
+async function syncHubSpotCompanies({ force = false } = {}) {
+  if (!force && hubSpotSyncCache) return hubSpotSyncCache;
+  if (!force && hubSpotSyncPromise) return hubSpotSyncPromise;
+
+  const syncPromise = (async () => {
+  const companies = [];
+  let after = null;
+  let newlyRegistered = 0;
+  let pageCount = 0;
+
+  // Pull all pages in bounded batches. The backend keeps the HubSpot key private
+  // and assigns Pinbirds IDs in pb_record_registry.
+  do {
+    const body = { action: "sync", limit: 100 };
+    if (after) body.after = after;
+
+    const { data, error } = await supabase.functions.invoke("hubspot-companies", { body });
+    if (error) throw new Error(error.message || "Unable to reach the HubSpot integration.");
+    if (!data?.success) throw new Error(data?.error || "HubSpot synchronization failed.");
+
+    if (Array.isArray(data.companies)) companies.push(...data.companies);
+    newlyRegistered += Number(data.newlyRegistered || 0);
+    after = data.paging?.next?.after || data.nextAfter || null;
+    pageCount += 1;
+  } while (after && pageCount < 20);
+
+  return {
+    companies: companies.map(mapHubSpotCompany),
+    newlyRegistered,
+    pageCount,
+    hasMore: Boolean(after),
+  };
+  })();
+
+  hubSpotSyncPromise = syncPromise;
+  try {
+    const result = await syncPromise;
+    hubSpotSyncCache = result;
+    return result;
+  } finally {
+    if (hubSpotSyncPromise === syncPromise) hubSpotSyncPromise = null;
+  }
+}
 
 function Dashboard() {
+  const [companies, setCompanies] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState("");
+  const [syncMessage, setSyncMessage] = useState("");
+
+  async function loadDashboard({ showRefresh = false } = {}) {
+    if (showRefresh) setRefreshing(true);
+    else setLoading(true);
+    setError("");
+    setSyncMessage("");
+
+    try {
+      const result = await syncHubSpotCompanies({ force: showRefresh });
+      setCompanies(result.companies);
+      setSyncMessage(
+        `${result.companies.length} HubSpot companies loaded · ${result.newlyRegistered} new Pinbirds IDs assigned` +
+        (result.hasMore ? " · Showing first 2,000 records; more pages remain" : "")
+      );
+    } catch (loadError) {
+      console.error("Dashboard HubSpot sync failed:", loadError);
+      setError(loadError.message || "Could not load live HubSpot companies.");
+    } finally {
+      setLoading(false);
+      setRefreshing(false);
+    }
+  }
+
+  useEffect(() => {
+    let active = true;
+    syncHubSpotCompanies()
+      .then((result) => {
+        if (!active) return;
+        setCompanies(result.companies);
+        setSyncMessage(
+          `${result.companies.length} HubSpot companies loaded · ${result.newlyRegistered} new Pinbirds IDs assigned` +
+          (result.hasMore ? " · Showing first 2,000 records; more pages remain" : "")
+        );
+      })
+      .catch((loadError) => {
+        if (!active) return;
+        console.error("Dashboard HubSpot sync failed:", loadError);
+        setError(loadError.message || "Could not load live HubSpot companies.");
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => { active = false; };
+  }, []);
+
+  const highPriority = companies.filter((company) => company.priority === "High").length;
+  const unassignedIndustry = companies.filter((company) => company.industry === "Unassigned").length;
+  const industryCounts = Object.entries(
+    companies.reduce((counts, company) => {
+      const industry = company.industry || "Unassigned";
+      counts[industry] = (counts[industry] || 0) + 1;
+      return counts;
+    }, {})
+  ).sort((a, b) => b[1] - a[1]).slice(0, 6);
+
+  const metricCards = [
+    { title: "HubSpot Businesses", value: loading ? "—" : companies.length, detail: "Live company records", icon: Building2 },
+    { title: "High Priority", value: loading ? "—" : highPriority, detail: "Based on prospect priority", icon: Star },
+    { title: "Industry Unassigned", value: loading ? "—" : unassignedIndustry, detail: "Records needing classification", icon: Network },
+    { title: "Contacts / Deals", value: "—", detail: "Integration permissions not enabled", icon: Users },
+  ];
+
   return (
     <div className="page-content">
       <div className="page-heading">
         <div>
-          <div className="eyebrow">SECTION 01 / OVERVIEW</div>
+          <div className="eyebrow">SECTION 01 / LIVE OVERVIEW</div>
           <h1>Agency overview<span>.</span></h1>
-          <p>Monitor your business development and sales performance.</p>
+          <p>Live company data from HubSpot with Pinbirds ID synchronization.</p>
         </div>
         <div className="heading-actions">
-          <select defaultValue="30">
-            <option value="7">Last 7 days</option>
-            <option value="30">Last 30 days</option>
-            <option value="90">Last 90 days</option>
-          </select>
-          <button className="button-primary"><Plus size={16} /> Add business</button>
+          <span className="panel-tag">{error ? "SYNC ISSUE" : loading ? "CONNECTING" : "HUBSPOT CONNECTED"}</span>
+          <button className="button-secondary" onClick={() => loadDashboard({ showRefresh: true })} disabled={loading || refreshing}>
+            {refreshing ? "Refreshing…" : "Refresh HubSpot"}
+          </button>
         </div>
       </div>
 
+      {error && <div className="integration-alert" role="alert">HubSpot sync failed: {error}</div>}
+      {syncMessage && <p className="small-disclaimer">{syncMessage}</p>}
+
       <div className="metrics-grid">
-        {metrics.map((metric) => {
+        {metricCards.map((metric) => {
           const Icon = metric.icon;
           return (
             <div className="metric-card" key={metric.title}>
-              <div className="metric-top">
-                <span>{metric.title}</span>
-                <Icon size={18} />
-              </div>
+              <div className="metric-top"><span>{metric.title}</span><Icon size={18} /></div>
               <div className="metric-value">{metric.value}</div>
               <div className="metric-detail">{metric.detail}</div>
             </div>
@@ -128,129 +249,60 @@ function Dashboard() {
       </div>
 
       <div className="dashboard-grid">
-        <section className="panel revenue-panel">
-          <div className="panel-heading">
-            <div>
-              <span className="eyebrow">FINANCIAL PERFORMANCE</span>
-              <h2>Revenue overview</h2>
-            </div>
-            <span className="panel-tag">DEMO DATA</span>
-          </div>
-
-          <div className="revenue-total">
-            ₹3,83,000
-            <span><ArrowUpRight size={15} /> Illustrative revenue</span>
-          </div>
-
-          <div className="chart-container">
-            <ResponsiveContainer width="100%" height="100%">
-              <AreaChart data={revenueData}>
-                <defs>
-                  <linearGradient id="yellowFill" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stopColor="#fdea2b" stopOpacity={0.35} />
-                    <stop offset="95%" stopColor="#fdea2b" stopOpacity={0.02} />
-                  </linearGradient>
-                </defs>
-                <CartesianGrid strokeDasharray="3 3" stroke="#e8e7df" />
-                <XAxis dataKey="month" axisLine={false} tickLine={false} />
-                <YAxis axisLine={false} tickLine={false} />
-                <Tooltip formatter={(value) => `₹${value.toLocaleString("en-IN")}`} />
-                <Area
-                  type="monotone"
-                  dataKey="revenue"
-                  stroke="#11110f"
-                  strokeWidth={2}
-                  fill="url(#yellowFill)"
-                />
-              </AreaChart>
-            </ResponsiveContainer>
-          </div>
-        </section>
-
         <section className="panel industry-panel">
           <div className="panel-heading">
-            <div>
-              <span className="eyebrow">BUSINESS DISTRIBUTION</span>
-              <h2>Businesses by industry</h2>
+            <div><span className="eyebrow">HUBSPOT COMPANY DATA</span><h2>Businesses by industry</h2></div>
+            <span className="panel-tag">LIVE DATA</span>
+          </div>
+          {loading ? <p className="empty-message">Loading company records…</p> : industryCounts.length ? (
+            <div className="industry-list">
+              {industryCounts.map(([industry, count]) => (
+                <div className="industry-item" key={industry}>
+                  <div className="industry-label"><span>{industry}</span><strong>{count}</strong></div>
+                  <div className="progress-track"><div className="progress-fill" style={{ width: `${companies.length ? (count / companies.length) * 100 : 0}%` }} /></div>
+                </div>
+              ))}
             </div>
-          </div>
+          ) : <p className="empty-message">No company records returned by HubSpot.</p>}
+        </section>
 
-          <div className="industry-list">
-            {industries.map((industry) => (
-              <div className="industry-item" key={industry.name}>
-                <div className="industry-label">
-                  <span>{industry.name}</span>
-                  <strong>{industry.count}</strong>
-                </div>
-                <div className="progress-track">
-                  <div
-                    className="progress-fill"
-                    style={{ width: `${(industry.count / 38) * 100}%` }}
-                  />
-                </div>
-              </div>
-            ))}
+        <section className="panel activity-panel">
+          <div className="panel-heading">
+            <div><span className="eyebrow">INTEGRATION COVERAGE</span><h2>Connected systems</h2></div>
           </div>
+          <div className="integration-status-list">
+            <div><span className="integration-status-dot online" /><strong>HubSpot Companies</strong><span>Connected</span></div>
+            <div><span className="integration-status-dot online" /><strong>Supabase Auth</strong><span>Connected</span></div>
+            <div><span className="integration-status-dot offline" /><strong>HubSpot Contacts & Deals</strong><span>Not enabled</span></div>
+            <div><span className="integration-status-dot offline" /><strong>Google / Social APIs</strong><span>Not connected</span></div>
+          </div>
+          <p className="small-disclaimer">The current HubSpot service key has company read/write and company schema read scopes only. Other CRM modules are not represented as live data.</p>
         </section>
       </div>
 
       <section className="panel activity-panel">
         <div className="panel-heading">
-          <div>
-            <span className="eyebrow">LATEST OPERATIONS</span>
-            <h2>Recent activities</h2>
-          </div>
-          <button className="button-secondary">View all activities</button>
+          <div><span className="eyebrow">LATEST HUBSPOT RECORDS</span><h2>Recently returned businesses</h2></div>
+          <span className="panel-tag">{loading ? "LOADING" : `${Math.min(companies.length, 8)} SHOWN`}</span>
         </div>
-
         <div className="table-scroll">
           <table>
-            <thead>
-              <tr>
-                <th>BUSINESS</th>
-                <th>ACTIVITY</th>
-                <th>ASSIGNED TO</th>
-                <th>TIME</th>
-                <th>STATUS</th>
-              </tr>
-            </thead>
+            <thead><tr><th>BUSINESS</th><th>PINBIRDS ID</th><th>INDUSTRY</th><th>PRIORITY</th><th>LEAD STATUS</th></tr></thead>
             <tbody>
-              {activities.map((activity) => (
-                <tr key={activity.company}>
-                  <td className="company-cell">{activity.company}</td>
-                  <td>{activity.action}</td>
-                  <td>{activity.owner}</td>
-                  <td>{activity.time}</td>
-                  <td>
-                    <span className={`status status-${activity.status.toLowerCase()}`}>
-                      {activity.status}
-                    </span>
-                  </td>
+              {companies.slice(0, 8).map((company) => (
+                <tr key={company.hubspotId}>
+                  <td className="company-cell">{company.name}</td>
+                  <td>{company.pbId || "Pending"}</td>
+                  <td>{company.industry}</td>
+                  <td>{company.priority}</td>
+                  <td>{company.status}</td>
                 </tr>
               ))}
+              {!loading && companies.length === 0 && <tr><td colSpan="5"><div className="empty-message">No live HubSpot company records are available.</div></td></tr>}
             </tbody>
           </table>
         </div>
       </section>
-
-      <div className="dashboard-bottom">
-        <div className="mini-card">
-          <div className="mini-icon"><CalendarDays size={19} /></div>
-          <div><strong>8</strong><span>Upcoming meetings</span></div>
-        </div>
-        <div className="mini-card">
-          <div className="mini-icon"><CircleAlert size={19} /></div>
-          <div><strong>3</strong><span>Overdue follow-ups</span></div>
-        </div>
-        <div className="mini-card">
-          <div className="mini-icon"><Star size={19} /></div>
-          <div><strong>6</strong><span>High-priority prospects</span></div>
-        </div>
-        <div className="mini-card">
-          <div className="mini-icon"><MapPin size={19} /></div>
-          <div><strong>5</strong><span>Target cities</span></div>
-        </div>
-      </div>
     </div>
   );
 }
@@ -636,238 +688,139 @@ function CallingWorkspace() {
 
 
 function Businesses() {
-  const [businesses, setBusinesses] = useState(prospects);
+  const [businesses, setBusinesses] = useState([]);
   const [searchTerm, setSearchTerm] = useState("");
   const [industryFilter, setIndustryFilter] = useState("All");
   const [priorityFilter, setPriorityFilter] = useState("All");
-  const [selectedId, setSelectedId] = useState(prospects[0].id);
-  const [showForm, setShowForm] = useState(false);
+  const [selectedId, setSelectedId] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState("");
+  const [syncMessage, setSyncMessage] = useState("");
 
-  const [form, setForm] = useState({
-    name: "",
-    industry: "Healthcare",
-    subIndustry: "",
-    city: "",
-    website: "",
-    phone: "",
-    contactName: "",
-    contactTitle: "",
-    priority: "Medium",
-    services: "",
-  });
+  async function loadBusinesses({ showRefresh = false } = {}) {
+    if (showRefresh) setRefreshing(true);
+    else setLoading(true);
+    setError("");
+    setSyncMessage("");
 
-  const industries = [
-    "Healthcare",
-    "Education",
-    "Interior Design & Architecture",
-    "Restaurants & Cafés",
-    "Beauty & Wellness",
-    "Real Estate",
-  ];
+    try {
+      const result = await syncHubSpotCompanies({ force: showRefresh });
+      setBusinesses(result.companies);
+      setSelectedId((current) => result.companies.some((business) => business.id === current)
+        ? current
+        : (result.companies[0]?.id || ""));
+      setSyncMessage(
+        `${result.companies.length} live companies loaded · ${result.newlyRegistered} new Pinbirds IDs assigned` +
+        (result.hasMore ? " · First 2,000 records loaded" : "")
+      );
+    } catch (loadError) {
+      console.error("Businesses HubSpot sync failed:", loadError);
+      setError(loadError.message || "Could not load HubSpot companies.");
+    } finally {
+      setLoading(false);
+      setRefreshing(false);
+    }
+  }
 
+  useEffect(() => {
+    let active = true;
+    syncHubSpotCompanies()
+      .then((result) => {
+        if (!active) return;
+        setBusinesses(result.companies);
+        setSelectedId(result.companies[0]?.id || "");
+        setSyncMessage(
+          `${result.companies.length} live companies loaded · ${result.newlyRegistered} new Pinbirds IDs assigned` +
+          (result.hasMore ? " · First 2,000 records loaded" : "")
+        );
+      })
+      .catch((loadError) => {
+        if (!active) return;
+        console.error("Businesses HubSpot sync failed:", loadError);
+        setError(loadError.message || "Could not load HubSpot companies.");
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => { active = false; };
+  }, []);
+
+  const industries = [...new Set(businesses.map((business) => business.industry).filter(Boolean))].sort();
   const filteredBusinesses = businesses.filter((business) => {
-    const matchesSearch =
-      `${business.name} ${business.contact.name} ${business.city}`
-        .toLowerCase()
-        .includes(searchTerm.toLowerCase());
-
-    const matchesIndustry =
-      industryFilter === "All" || business.industry === industryFilter;
-
-    const matchesPriority =
-      priorityFilter === "All" || business.priority === priorityFilter;
-
+    const searchable = `${business.name} ${business.contact?.name || ""} ${business.city} ${business.hubspotId}`.toLowerCase();
+    const matchesSearch = searchable.includes(searchTerm.toLowerCase());
+    const matchesIndustry = industryFilter === "All" || business.industry === industryFilter;
+    const matchesPriority = priorityFilter === "All" || business.priority === priorityFilter;
     return matchesSearch && matchesIndustry && matchesPriority;
   });
+  const selectedBusiness = businesses.find((business) => business.id === selectedId);
 
-  const selectedBusiness =
-    businesses.find((business) => business.id === selectedId);
-
-  function updateForm(event) {
-    const { name, value } = event.target;
-    setForm((previous) => ({ ...previous, [name]: value }));
-  }
-
-  function addBusiness(event) {
-    event.preventDefault();
-
-    if (!form.name.trim()) return;
-
-    const newBusiness = {
-      id: `PB-CMP-DEMO-${String(businesses.length + 1).padStart(4, "0")}`,
-      name: form.name.trim(),
-      industry: form.industry,
-      subIndustry: form.subIndustry || "Not specified",
-      city: form.city || "Not specified",
-      website: form.website || "Not provided",
-      phone: form.phone || "Not provided",
-      rating: "Not researched",
-      reviews: "--",
-      priority: form.priority,
-      status: "New",
-      contact: {
-        name: form.contactName || "Contact not added",
-        title: form.contactTitle || "Not specified",
-        phone: form.phone || "Not provided",
-        email: "Not provided",
-      },
-      services: form.services
-        ? form.services.split(",").map((service) => service.trim()).filter(Boolean)
-        : [],
-      instagram: "Not added",
-      followers: "--",
-      lastPost: "--",
-      research: "Business research has not been completed yet.",
-    };
-
-    setBusinesses((previous) => [newBusiness, ...previous]);
-    setSelectedId(newBusiness.id);
-    setShowForm(false);
-
-    setForm({
-      name: "",
-      industry: "Healthcare",
-      subIndustry: "",
-      city: "",
-      website: "",
-      phone: "",
-      contactName: "",
-      contactTitle: "",
-      priority: "Medium",
-      services: "",
-    });
-  }
+  const highPriorityCount = businesses.filter((business) => business.priority === "High").length;
+  const newProspectCount = businesses.filter((business) => business.status.toLowerCase() === "new").length;
 
   return (
     <div className="page-content businesses-page">
       <div className="page-heading">
         <div>
-          <div className="eyebrow">SECTION 03 / DATABASE MANAGEMENT</div>
+          <div className="eyebrow">SECTION 03 / HUBSPOT COMPANY REGISTER</div>
           <h1>Businesses<span>.</span></h1>
-          <p>Manage prospects, target industries and business relationships.</p>
+          <p>Live company records from HubSpot with automatically assigned Pinbirds IDs.</p>
         </div>
-
-        <button
-          className="button-primary"
-          onClick={() => setShowForm(true)}
-        >
-          <Plus size={16} /> Add business
-        </button>
+        <div className="heading-actions">
+          <button className="button-secondary" onClick={() => loadBusinesses({ showRefresh: true })} disabled={loading || refreshing}>
+            {refreshing ? "Syncing…" : "Refresh / Sync"}
+          </button>
+          <a className="button-primary" href="https://app.hubspot.com" target="_blank" rel="noreferrer">Add in HubSpot <ArrowUpRight size={15} /></a>
+        </div>
       </div>
 
+      {error && <div className="integration-alert" role="alert">HubSpot sync failed: {error}</div>}
+      {syncMessage && <p className="small-disclaimer">{syncMessage}</p>}
+
       <div className="business-summary">
-        <div className="business-summary-card">
-          <span>TOTAL BUSINESSES</span>
-          <strong>{businesses.length}</strong>
-        </div>
-        <div className="business-summary-card">
-          <span>HIGH PRIORITY</span>
-          <strong>{businesses.filter((b) => b.priority === "High").length}</strong>
-        </div>
-        <div className="business-summary-card">
-          <span>NEW PROSPECTS</span>
-          <strong>{businesses.filter((b) => b.status === "New").length}</strong>
-        </div>
+        <div className="business-summary-card"><span>TOTAL BUSINESSES</span><strong>{loading ? "—" : businesses.length}</strong></div>
+        <div className="business-summary-card"><span>HIGH PRIORITY</span><strong>{loading ? "—" : highPriorityCount}</strong></div>
+        <div className="business-summary-card"><span>NEW PROSPECTS</span><strong>{loading ? "—" : newProspectCount}</strong></div>
       </div>
 
       <section className="panel businesses-table-panel">
         <div className="business-toolbar">
-          <div className="business-search">
-            <Search size={16} />
-            <input
-              placeholder="Search businesses, contacts or locations..."
-              value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
-            />
-          </div>
-
-          <select
-            value={industryFilter}
-            onChange={(e) => setIndustryFilter(e.target.value)}
-          >
+          <div className="business-search"><Search size={16} /><input placeholder="Search companies, locations or HubSpot IDs…" value={searchTerm} onChange={(event) => setSearchTerm(event.target.value)} /></div>
+          <select value={industryFilter} onChange={(event) => setIndustryFilter(event.target.value)}>
             <option value="All">All industries</option>
-            {industries.map((industry) => (
-              <option key={industry}>{industry}</option>
-            ))}
+            {industries.map((industry) => <option key={industry} value={industry}>{industry}</option>)}
           </select>
-
-          <select
-            value={priorityFilter}
-            onChange={(e) => setPriorityFilter(e.target.value)}
-          >
+          <select value={priorityFilter} onChange={(event) => setPriorityFilter(event.target.value)}>
             <option value="All">All priorities</option>
             <option value="High">High priority</option>
             <option value="Medium">Medium priority</option>
             <option value="Low">Low priority</option>
+            <option value="Unassigned">Unassigned</option>
           </select>
         </div>
 
         <div className="business-result-count">
-          Showing {filteredBusinesses.length} of {businesses.length} businesses
-          <span>DEMO DATA</span>
+          {loading ? "Loading HubSpot companies…" : `Showing ${filteredBusinesses.length} of ${businesses.length} HubSpot companies`}
+          <span>LIVE HUBSPOT DATA</span>
         </div>
 
         <div className="table-scroll">
           <table className="business-table">
-            <thead>
-              <tr>
-                <th>BUSINESS</th>
-                <th>INDUSTRY</th>
-                <th>LOCATION</th>
-                <th>CONTACT</th>
-                <th>PRIORITY</th>
-                <th>STATUS</th>
-                <th>ACTION</th>
-              </tr>
-            </thead>
-
+            <thead><tr><th>BUSINESS / PINBIRDS ID</th><th>INDUSTRY</th><th>LOCATION</th><th>PHONE</th><th>PRIORITY</th><th>LEAD STATUS</th><th>ACTION</th></tr></thead>
             <tbody>
               {filteredBusinesses.map((business) => (
-                <tr
-                  key={business.id}
-                  className={selectedId === business.id ? "selected-business-row" : ""}
-                >
-                  <td>
-                    <button
-                      className="business-name-button"
-                      onClick={() => setSelectedId(business.id)}
-                    >
-                      <strong>{business.name}</strong>
-                      <small>{business.id}</small>
-                    </button>
-                  </td>
-                  <td>
-                    <div>{business.industry}</div>
-                    <small>{business.subIndustry}</small>
-                  </td>
+                <tr key={business.hubspotId} className={selectedId === business.id ? "selected-business-row" : ""}>
+                  <td><button className="business-name-button" onClick={() => setSelectedId(business.id)}><strong>{business.name}</strong><small>{business.pbId || "Pinbirds ID pending"} · HS {business.hubspotId}</small></button></td>
+                  <td><div>{business.industry}</div><small>{business.subIndustry}</small></td>
                   <td>{business.city}</td>
-                  <td>{business.contact.name}</td>
-                  <td>
-                    <span className={`priority ${business.priority.toLowerCase()}`}>
-                      {business.priority}
-                    </span>
-                  </td>
+                  <td>{business.phone}</td>
+                  <td><span className={`priority ${business.priority.toLowerCase()}`}>{business.priority}</span></td>
                   <td>{business.status}</td>
-                  <td>
-                    <button
-                      className="view-business-button"
-                      onClick={() => setSelectedId(business.id)}
-                    >
-                      View →
-                    </button>
-                  </td>
+                  <td><button className="view-business-button" onClick={() => setSelectedId(business.id)}>View →</button></td>
                 </tr>
               ))}
-
-              {filteredBusinesses.length === 0 && (
-                <tr>
-                  <td colSpan="7">
-                    <div className="empty-message">
-                      No businesses match your search or filters.
-                    </div>
-                  </td>
-                </tr>
-              )}
+              {!loading && filteredBusinesses.length === 0 && <tr><td colSpan="7"><div className="empty-message">{error ? "Company data could not be loaded. Check the integration error above." : "No HubSpot companies match this search or filter."}</div></td></tr>}
             </tbody>
           </table>
         </div>
@@ -876,204 +829,28 @@ function Businesses() {
       {selectedBusiness && (
         <section className="panel business-detail-panel">
           <div className="panel-heading">
-            <div>
-              <span className="eyebrow">SELECTED BUSINESS / DEMO PROFILE</span>
-              <h2>{selectedBusiness.name}</h2>
-            </div>
-            <span className={`priority ${selectedBusiness.priority.toLowerCase()}`}>
-              {selectedBusiness.priority} Priority
-            </span>
+            <div><span className="eyebrow">LIVE HUBSPOT COMPANY PROFILE</span><h2>{selectedBusiness.name}</h2></div>
+            <span className={`priority ${selectedBusiness.priority.toLowerCase()}`}>{selectedBusiness.priority} Priority</span>
           </div>
-
           <div className="business-detail-grid">
-            <div>
-              <span>INDUSTRY</span>
-              <strong>{selectedBusiness.industry}</strong>
-            </div>
-            <div>
-              <span>SUB-INDUSTRY</span>
-              <strong>{selectedBusiness.subIndustry}</strong>
-            </div>
-            <div>
-              <span>LOCATION</span>
-              <strong>{selectedBusiness.city}</strong>
-            </div>
-            <div>
-              <span>CONTACT PERSON</span>
-              <strong>{selectedBusiness.contact.name}</strong>
-            </div>
-            <div>
-              <span>PHONE</span>
-              <strong>{selectedBusiness.phone || selectedBusiness.contact.phone}</strong>
-            </div>
-            <div>
-              <span>GOOGLE RATING</span>
-              <strong>{selectedBusiness.rating} / 5</strong>
-            </div>
-            <div>
-              <span>WEBSITE</span>
-              <strong>{selectedBusiness.website}</strong>
-            </div>
-            <div>
-              <span>LEAD STATUS</span>
-              <strong>{selectedBusiness.status}</strong>
-            </div>
+            <div><span>PINBIRDS ID</span><strong>{selectedBusiness.pbId || "Pending registry sync"}</strong></div>
+            <div><span>HUBSPOT RECORD ID</span><strong>{selectedBusiness.hubspotId}</strong></div>
+            <div><span>INDUSTRY</span><strong>{selectedBusiness.industry}</strong></div>
+            <div><span>SUB-INDUSTRY</span><strong>{selectedBusiness.subIndustry}</strong></div>
+            <div><span>LOCATION</span><strong>{selectedBusiness.city}</strong></div>
+            <div><span>PHONE</span><strong>{selectedBusiness.phone}</strong></div>
+            <div><span>WEBSITE</span><strong>{selectedBusiness.website}</strong></div>
+            <div><span>LEAD STATUS</span><strong>{selectedBusiness.status}</strong></div>
+            <div><span>CONTACT PERSON</span><strong>Use the HubSpot Contacts record</strong></div>
+            <div><span>GOOGLE RATING</span><strong>Not connected</strong></div>
           </div>
-
           <div className="business-services-detail">
             <span>INTERESTED SERVICES</span>
-            <div className="service-tags">
-              {selectedBusiness.services.length > 0
-                ? selectedBusiness.services.map((service) => (
-                    <span key={service}>{service}</span>
-                  ))
-                : <small>No services recorded yet.</small>}
-            </div>
+            <div className="service-tags">{selectedBusiness.services.length ? selectedBusiness.services.map((service) => <span key={service}>{service}</span>) : <small>No services assigned in HubSpot.</small>}</div>
           </div>
-
-          <p className="small-disclaimer">
-            {selectedBusiness.research}
-          </p>
+          <p className="small-disclaimer">{selectedBusiness.research}</p>
+          <p className="small-disclaimer">Changes to company records must currently be made in HubSpot. Use Refresh / Sync to pull the latest values and Pinbirds ID mapping.</p>
         </section>
-      )}
-
-      {showForm && (
-        <div className="business-modal-backdrop">
-          <div className="business-modal">
-            <div className="panel-heading">
-              <div>
-                <span className="eyebrow">NEW RECORD / DEMO</span>
-                <h2>Add a business</h2>
-              </div>
-              <button
-                className="modal-close"
-                onClick={() => setShowForm(false)}
-              >
-                ×
-              </button>
-            </div>
-
-            <form onSubmit={addBusiness}>
-              <div className="business-form-grid">
-                <label>
-                  Business name *
-                  <input
-                    name="name"
-                    value={form.name}
-                    onChange={updateForm}
-                    placeholder="ABC Dental Clinic"
-                    required
-                  />
-                </label>
-
-                <label>
-                  Industry
-                  <select name="industry" value={form.industry} onChange={updateForm}>
-                    {industries.map((industry) => (
-                      <option key={industry}>{industry}</option>
-                    ))}
-                  </select>
-                </label>
-
-                <label>
-                  Sub-industry
-                  <input
-                    name="subIndustry"
-                    value={form.subIndustry}
-                    onChange={updateForm}
-                    placeholder="Dental Clinics"
-                  />
-                </label>
-
-                <label>
-                  City
-                  <input
-                    name="city"
-                    value={form.city}
-                    onChange={updateForm}
-                    placeholder="Pune, Maharashtra"
-                  />
-                </label>
-
-                <label>
-                  Website
-                  <input
-                    name="website"
-                    value={form.website}
-                    onChange={updateForm}
-                    placeholder="https://example.com"
-                  />
-                </label>
-
-                <label>
-                  Business phone
-                  <input
-                    name="phone"
-                    value={form.phone}
-                    onChange={updateForm}
-                    placeholder="+91..."
-                  />
-                </label>
-
-                <label>
-                  Contact person
-                  <input
-                    name="contactName"
-                    value={form.contactName}
-                    onChange={updateForm}
-                    placeholder="Business owner"
-                  />
-                </label>
-
-                <label>
-                  Designation
-                  <input
-                    name="contactTitle"
-                    value={form.contactTitle}
-                    onChange={updateForm}
-                    placeholder="Owner / Director"
-                  />
-                </label>
-
-                <label>
-                  Prospect priority
-                  <select name="priority" value={form.priority} onChange={updateForm}>
-                    <option>High</option>
-                    <option>Medium</option>
-                    <option>Low</option>
-                  </select>
-                </label>
-
-                <label>
-                  Interested services
-                  <input
-                    name="services"
-                    value={form.services}
-                    onChange={updateForm}
-                    placeholder="Reels, Social Media Management"
-                  />
-                </label>
-              </div>
-
-              <div className="business-form-actions">
-                <button
-                  type="button"
-                  className="button-secondary"
-                  onClick={() => setShowForm(false)}
-                >
-                  Cancel
-                </button>
-                <button type="submit" className="button-primary">
-                  <Plus size={15} /> Save demo business
-                </button>
-              </div>
-            </form>
-
-            <p className="small-disclaimer">
-              This creates a temporary demonstration record only. It does not save to HubSpot or Supabase.
-            </p>
-          </div>
-        </div>
       )}
     </div>
   );
@@ -2229,7 +2006,7 @@ function IndustryIntelligence() {
         </div>
 
         <div className="industry-card-grid">
-          {matchingIndustries.map((industry, index) => {
+          {matchingIndustries.map((industry) => {
             const businessCount = prospects.filter(
               (business) => business.industry === industry.name
             ).length;
@@ -5181,10 +4958,6 @@ function Reports() {
     (deal) => ownerFilter === "All" || deal.owner === ownerFilter
   );
 
-  const filteredActivities = initialActivities.filter(
-    (activity) => ownerFilter === "All" || activity.owner === ownerFilter
-  );
-
   const filteredTeam = initialTeamMembers.filter(
     (member) => ownerFilter === "All" || member.name === ownerFilter
   );
@@ -5236,11 +5009,6 @@ function Reports() {
     };
   });
 
-  const activityRows = ["Call", "Task", "Meeting", "Note"].map((type) => ({
-    name: type,
-    count: filteredActivities.filter((activity) => activity.type === type).length,
-  }));
-
   const activeClients = initialClients.filter(
     (client) => client.status === "Active"
   );
@@ -5250,19 +5018,14 @@ function Reports() {
     0
   );
 
-  const totalTasks = filteredTeam.reduce(
-    (sum, member) => sum + member.tasksDue + member.tasksCompleted,
-    0
-  );
-
   const completedTasks = filteredTeam.reduce(
     (sum, member) => sum + member.tasksCompleted,
     0
   );
 
   const exportCSV = () => {
-    let headers = [];
-    let rows = [];
+    let headers;
+    let rows;
 
     if (activeReport === "Sales") {
       headers = ["Deal Name", "Stage", "Owner", "Amount", "Service"];
@@ -5754,15 +5517,15 @@ function SettingsPage() {
   const integrations = [
     {
       name: "HubSpot CRM",
-      description: "Synchronize companies, contacts, deals and activities.",
-      phase: "Phase 2",
-      status: "Not connected",
+      description: "Company records and Pinbirds ID registry are connected. Contacts and deals are not enabled yet.",
+      phase: "Phase 1",
+      status: "Companies connected",
     },
     {
       name: "Supabase",
-      description: "Database, authentication and persistent application data.",
-      phase: "Phase 2",
-      status: "Not connected",
+      description: "Authentication, team access checks, database and Pinbirds ID generation.",
+      phase: "Active",
+      status: "Connected",
     },
     {
       name: "Google Calendar",
@@ -6105,12 +5868,12 @@ function SettingsPage() {
               <div className="settings-section-heading">
                 <span className="eyebrow">ACCOUNT ADMINISTRATION</span>
                 <h2>Access & Security</h2>
-                <p>Review the planned user roles and application security structure.</p>
+                <p>Supabase verifies each signed-in user against the active team-member table. The directory below is the planned organization structure.</p>
               </div>
 
               <div className="security-notice">
                 <CircleAlert size={17} />
-                User authentication and permission enforcement will be configured using Supabase in Phase 2.
+                Supabase authentication and active team-member verification are enabled for this workspace.
               </div>
 
               <div className="access-table-wrapper">
@@ -6137,15 +5900,15 @@ function SettingsPage() {
               <div className="security-information">
                 <div>
                   <strong>Database security</strong>
-                  <span>Supabase Row Level Security to be implemented.</span>
+                  <span>Row Level Security is enabled on the protected Pinbirds tables.</span>
                 </div>
                 <div>
                   <strong>CRM credentials</strong>
-                  <span>Server-side secure storage required for HubSpot OAuth.</span>
+                  <span>HubSpot Service Key is stored as a Supabase Edge Function secret, not in browser code.</span>
                 </div>
                 <div>
                   <strong>Unique identification</strong>
-                  <span>Pinbirds ID sequences will be generated in the backend.</span>
+                  <span>Pinbirds IDs are generated by the database function and stored in the record registry.</span>
                 </div>
               </div>
             </>
@@ -6161,8 +5924,7 @@ function SettingsPage() {
       </div>
 
       <p className="small-disclaimer">
-        Settings are currently frontend demonstration state. They are not persistently saved.
-        Integration connections, authentication and permissions are not active.
+        Workspace preferences and notification switches are currently local to this browser session. Supabase authentication and the HubSpot Companies integration are active; the remaining integrations are not connected.
       </p>
     </div>
   );
@@ -6183,7 +5945,7 @@ function App() {
           </div>
         </div>
 
-        <div className="demo-label">DEMONSTRATION ENVIRONMENT</div>
+        <div className="demo-label">LIVE CRM / PILOT</div>
 
         <nav className="navigation">
           <div className="nav-label">WORKSPACE</div>
@@ -6232,7 +5994,7 @@ function App() {
           </div>
 
           <div className="topbar-right">
-            <span className="system-date">20 NOV 2026 · IST</span>
+            <span className="system-date">{new Intl.DateTimeFormat("en-IN", { day: "2-digit", month: "short", year: "numeric", timeZone: "Asia/Kolkata" }).format(new Date())} · IST</span>
             <button className="icon-button" aria-label="Notifications"><Bell size={18} /></button>
             <div className="user-chip">
               <div className="avatar small">V</div>
@@ -6241,9 +6003,9 @@ function App() {
           </div>
         </header>
 
-        <div className="demo-banner">
-          DEMONSTRATION ENVIRONMENT
-          <span>All displayed data is fictional. Live integrations are not connected.</span>
+        <div className="demo-banner integration-banner">
+          PARTIAL INTEGRATION
+          <span>Businesses are loaded from HubSpot. Contacts, deals, activities, Google Maps and social APIs are not connected yet; those sections remain demonstration modules.</span>
         </div>
 
         {activePage === "Dashboard" ? (

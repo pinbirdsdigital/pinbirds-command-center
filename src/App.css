@@ -367,7 +367,7 @@ button {
 
 .metrics-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 13px;
   margin-bottom: 18px;
 }
@@ -3930,4 +3930,74 @@ tbody tr:last-child td {
     justify-content: space-between;
     align-items: center;
   }
+}
+
+
+/* LIVE INTEGRATION STATUS */
+.integration-banner {
+  background: #fff0c2;
+  border-bottom: 1px solid #ecd98b;
+}
+
+.integration-alert {
+  margin: 0 0 18px;
+  padding: 12px 14px;
+  border: 1px solid #e8b6ae;
+  background: #fff0ee;
+  color: #8f2f22;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.integration-status-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+
+.integration-status-list > div {
+  display: grid;
+  grid-template-columns: 10px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 9px;
+  padding: 13px 0;
+  border-bottom: 1px solid #eeede6;
+  font-size: 10px;
+}
+
+.integration-status-list > div:last-child {
+  border-bottom: 0;
+}
+
+.integration-status-list strong {
+  color: #262620;
+}
+
+.integration-status-list > div > span:last-child {
+  color: #85847a;
+  font-size: 9px;
+}
+
+.integration-status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  display: inline-block;
+}
+
+.integration-status-dot.online {
+  background: #27965b;
+}
+
+.integration-status-dot.offline {
+  background: #c4a24d;
+}
+
+.heading-actions .button-primary {
+  text-decoration: none;
+}
+
+button:disabled {
+  opacity: 0.55;
+  cursor: wait;
 }

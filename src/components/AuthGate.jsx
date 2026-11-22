@@ -40,6 +40,11 @@ const [resetMessage, setResetMessage] = useState("");
   }
 
   setSession(newSession);
+  if (!newSession) {
+    setProfile(null);
+    setAccessError("");
+    setProfileLoading(false);
+  }
 });
 
     supabase.auth.getSession().then(({ data, error }) => {
@@ -64,9 +69,6 @@ const [resetMessage, setResetMessage] = useState("");
     let active = true;
 
     if (!session) {
-      setProfile(null);
-      setAccessError("");
-      setProfileLoading(false);
       return () => {
         active = false;
       };
