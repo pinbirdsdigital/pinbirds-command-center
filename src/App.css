@@ -331,6 +331,20 @@ button {
   color: #333;
 }
 
+
+.page-heading-actions {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-shrink: 0;
+}
+
+.integration-subtitle {
+  margin: -15px 0 17px;
+  color: #85847a;
+  font-size: 10px;
+}
+
 /* BUTTONS */
 
 .button-primary {
@@ -2472,7 +2486,7 @@ tbody tr:last-child td {
 
 .kanban-board {
   display: grid;
-  grid-template-columns: repeat(9, 245px);
+  grid-template-columns: repeat(var(--deal-stage-count, 9), 245px);
   gap: 11px;
   overflow-x: auto;
   padding-bottom: 14px;
@@ -4000,4 +4014,51 @@ tbody tr:last-child td {
 button:disabled {
   opacity: 0.55;
   cursor: wait;
+}
+
+
+.business-form-grid .full-width {
+  grid-column: 1 / -1;
+}
+
+.business-form-grid .full-width textarea {
+  display: block;
+  width: 100%;
+  margin-top: 7px;
+  padding: 11px;
+  border: 1px solid #dfded6;
+  background: white;
+  color: #222;
+  font: inherit;
+  font-size: 11px;
+  resize: vertical;
+}
+
+@media (max-width: 700px) {
+  .page-heading-actions {
+    width: 100%;
+    justify-content: flex-start;
+    flex-wrap: wrap;
+  }
+}
+
+/* Live HubSpot Activities integration feedback */
+.integration-error,
+.integration-success {
+  margin-top: 12px;
+  padding: 11px 13px;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.integration-error {
+  color: #9b2c25;
+  background: #fff0ed;
+  border: 1px solid #f0c7c0;
+}
+
+.integration-success {
+  color: #176b47;
+  background: #edf8f1;
+  border: 1px solid #cce7d6;
 }

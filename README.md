@@ -1,72 +1,51 @@
 # Pinbirds Command Center
 
-React + Vite workspace for Pinbirds Digital. Authentication is handled by Supabase. The Companies register and its Pinbirds ID mapping are synchronized through the deployed Supabase Edge Function `hubspot-companies`.
+React + Vite operating workspace for Pinbirds Digital. Supabase handles authentication and Pinbirds operational data; HubSpot is the source of truth for companies, contacts, deals and follow-up tasks.
 
-## 1. Local setup (Windows PowerShell)
+## Local setup (Windows PowerShell)
 
-Use Node.js 22.12+ (Node 22 LTS recommended).
+Use Node.js 22 LTS.
 
 ```powershell
 cd "$HOME\OneDrive\Documents\pinbirds-command-center"
-copy .env.example .env.local
 ```
 
-Open `.env.local` and add the existing Supabase project URL and publishable key:
+Keep your existing `.env.local` file. For a new local setup, copy `.env.example` to `.env.local` and fill in the Supabase project URL and publishable key:
 
 ```env
 VITE_SUPABASE_URL=https://YOUR_PROJECT_REF.supabase.co
 VITE_SUPABASE_PUBLISHABLE_KEY=YOUR_SUPABASE_PUBLISHABLE_KEY
 ```
 
-Install dependencies and start the app:
+Install dependencies and run:
 
 ```powershell
 npm.cmd install
 npm.cmd run dev
 ```
 
-The local address is fixed to **http://localhost:5173**. Close any older Vite terminal sessions before starting this one. Do not open an old port such as 5174 or 5175.
+Vite uses `http://127.0.0.1:5173/`. If port 5173 is already occupied, use the server already running at that address instead of launching another copy.
 
-## 2. Production build
+## Consolidated Supabase release
 
-```powershell
-npm.cmd run build
-```
+Follow **[DEPLOY-ALL-IN-ONE.md](./DEPLOY-ALL-IN-ONE.md)**. It contains the one-time rollout sequence and the exact integration requirements.
 
-The deployable output is generated in `dist/`.
+The complete deployable Edge Function is:
 
-## 3. Required Supabase setup
+`supabase/functions/hubspot-companies/index.ts`
 
-The app expects the existing Supabase project and these already-deployed resources:
+The one-time migration is:
 
-- Supabase Auth and `public.pb_team_members` for authenticated team access.
-- `public.pb_record_registry` and its Pinbirds ID trigger/function.
-- Supabase Edge Function named `hubspot-companies`.
-- Edge Function secret `HUBSPOT_SERVICE_KEY` (never place this key in `.env.local`, frontend code, or Cloudflare Vite variables).
+`supabase/migrations/202611230001_command_center_extended.sql`
 
-The Edge Function must accept `{ action: "sync", limit: 100, after?: "..." }` and return `success`, `companies`, `newlyRegistered`, and HubSpot `paging.next.after` when another page exists. It is responsible for verifying the caller's team role, contacting HubSpot server-side, and registering each HubSpot company in `pb_record_registry`.
-
-The current HubSpot service key scope set supports company read/write and company schema read. It does **not** enable Contacts, Deals, Tasks, or Associations. These modules are therefore not shown as live CRM data in this release.
-
-## 4. Security
-
-- `.env.local` is ignored by Git and must not be committed.
-- Only the Supabase publishable key belongs in the browser.
-- Keep the HubSpot Service Key and Supabase service-role/secret keys in Supabase Edge Function Secrets.
-- Never expose service credentials in `VITE_*` variables.
-
-## 5. Deployment
-
-Push the source to the private GitHub repository connected to the Cloudflare Worker. Cloudflare must use:
-
-- Build command: `npm run build`
-- Build output directory: `dist`
-- Environment variables: `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY`
-
-After deployment, the Worker URL must remain listed in Supabase Auth's allowed redirect URLs.
+The Edge Function reads `HUBSPOT_SERVICE_KEY` from Supabase Function Secrets. Optional Instagram Business Discovery uses server-side secrets `META_IG_USER_ID`, `META_IG_ACCESS_TOKEN`, and optionally `META_GRAPH_API_VERSION`. Never put either service credential in browser code, `.env.local`, a `VITE_*` variable, or GitHub.
 
 ## Current integration coverage
 
-- **Live:** Supabase sign-in and team membership check; HubSpot Companies synchronization; Pinbirds company ID registry.
-- **Not yet enabled:** HubSpot Contacts, Deals, activities/tasks and company-contact associations; Google Calendar/Maps; Instagram/Meta, YouTube and LinkedIn APIs.
-- **Local-only UI:** workspace preferences, notification switches and non-integrated modules. Do not treat their sample entries or figures as actual agency records.
+- Supabase authentication and active-team membership verification.
+- HubSpot companies, contacts, deals, pipelines and tasks; Pinbirds IDs; supported create/update actions.
+- Supabase-backed social account records, metric snapshots, client accounts and team directory details.
+- Optional Instagram Business Discovery for eligible public professional accounts when Meta credentials and app access are configured.
+- Industry classification, service assignments and reports derived from actual connected CRM records.
+
+See the consolidated deployment guide for important scope and provider limitations. Settings preferences remain workspace-local and are not presented as integrated CRM records.

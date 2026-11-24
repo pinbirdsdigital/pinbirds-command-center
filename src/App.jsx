@@ -1,8 +1,6 @@
 import { supabase } from "./lib/supabaseClient";
 import { useEffect, useState } from "react";
 import {
-Filter,
-Globe,
 ArrowRight,
   LayoutDashboard,
   PhoneCall,
@@ -20,8 +18,6 @@ ArrowRight,
   Search,
   Bell,
   Plus,
-  Star,
-  Clock3,
   ArrowUpRight,
   CheckCircle2,
   CircleAlert,
@@ -148,544 +144,362 @@ async function syncHubSpotCompanies({ force = false } = {}) {
   }
 }
 
+function mapHubSpotContact(record, companyByHubSpotId = new Map()) {
+  const properties = record?.properties || {};
+  const companyAssociation = record?.associations?.companies?.results?.[0]?.id || "";
+  const company = companyAssociation ? companyByHubSpotId.get(String(companyAssociation)) : null;
+
+  return {
+    id: record.pb_id || String(record.id || ""),
+    pbId: record.pb_id || "",
+    hubspotId: String(record.id || ""),
+    firstName: properties.firstname || "",
+    lastName: properties.lastname || "",
+    jobTitle: properties.jobtitle || "",
+    email: properties.email || "",
+    phone: properties.phone || properties.mobilephone || "",
+    whatsapp: properties.mobilephone || "",
+    companyId: company?.id || "",
+    companyName: company?.name || (companyAssociation ? "Associated company" : "Not associated"),
+    companyHubSpotId: String(companyAssociation || ""),
+    ownerId: properties.hubspot_owner_id || "",
+    leadStatus: displayHubSpotValue(properties.hs_lead_status || properties.lifecyclestage, "Not set"),
+    source: displayHubSpotValue(properties.hs_analytics_source || properties.hs_latest_source, "Not set"),
+    createdAt: record.createdAt || "",
+    updatedAt: record.updatedAt || "",
+  };
+}
+
+let hubSpotContactsCache = null;
+let hubSpotContactsPromise = null;
+
+async function syncHubSpotContacts({ force = false } = {}) {
+  if (!force && hubSpotContactsCache) return hubSpotContactsCache;
+  if (!force && hubSpotContactsPromise) return hubSpotContactsPromise;
+
+  const syncPromise = (async () => {
+    const companyResult = await syncHubSpotCompanies({ force });
+    const companyByHubSpotId = new Map(
+      companyResult.companies.map((company) => [String(company.hubspotId), company])
+    );
+    const records = [];
+    let newlyRegistered = 0;
+    let after = null;
+    let pageCount = 0;
+
+    do {
+      const body = { action: "syncContacts", limit: 100 };
+      if (after) body.after = after;
+      const { data, error } = await supabase.functions.invoke("hubspot-companies", { body });
+      if (error) throw new Error(error.message || "Unable to reach the HubSpot Contacts integration.");
+      if (!data?.success) throw new Error(data?.error || "HubSpot Contacts synchronization failed.");
+
+      if (Array.isArray(data.contacts)) records.push(...data.contacts);
+      newlyRegistered += Number(data.newlyRegistered || 0);
+      after = data.paging?.next?.after || data.nextAfter || null;
+      pageCount += 1;
+    } while (after && pageCount < 20);
+
+    return {
+      contacts: records.map((record) => mapHubSpotContact(record, companyByHubSpotId)),
+      newlyRegistered,
+      pageCount,
+      hasMore: Boolean(after),
+      companies: companyResult.companies,
+    };
+  })();
+
+  hubSpotContactsPromise = syncPromise;
+  try {
+    const result = await syncPromise;
+    hubSpotContactsCache = result;
+    return result;
+  } finally {
+    if (hubSpotContactsPromise === syncPromise) hubSpotContactsPromise = null;
+  }
+}
+
+
+function mapHubSpotDeal(record, companyByHubSpotId, contactByHubSpotId, pipelineById) {
+  const properties = record?.properties || {};
+  const pipelineId = String(properties.pipeline || 'default');
+  const pipeline = pipelineById.get(pipelineId);
+  const stageId = String(properties.dealstage || '');
+  const stage = pipeline?.stages?.find((item) => String(item.id) === stageId);
+  const companyAssociation = record?.associations?.companies?.results?.[0]?.id || '';
+  const contactAssociation = record?.associations?.contacts?.results?.[0]?.id || '';
+  const company = companyAssociation ? companyByHubSpotId.get(String(companyAssociation)) : null;
+  const contact = contactAssociation ? contactByHubSpotId.get(String(contactAssociation)) : null;
+  const closeDateRaw = properties.closedate || '';
+  const closeDate = closeDateRaw && /^\d+$/.test(String(closeDateRaw))
+    ? new Date(Number(closeDateRaw)).toISOString().slice(0, 10)
+    : String(closeDateRaw).slice(0, 10);
+  const probabilityRaw = stage?.metadata?.probability;
+  const probability = probabilityRaw !== undefined && probabilityRaw !== null
+    ? Number(probabilityRaw) * 100
+    : 0;
+
+  return {
+    id: record.pb_id || String(record.id || ''),
+    pbId: record.pb_id || '',
+    hubspotId: String(record.id || ''),
+    name: properties.dealname || 'Untitled deal',
+    companyId: company?.id || '',
+    companyHubSpotId: String(companyAssociation || ''),
+    companyName: company?.name || (companyAssociation ? 'Associated company' : 'Unlinked company'),
+    contactHubSpotId: String(contactAssociation || ''),
+    contactName: contact
+      ? `${contact.firstName} ${contact.lastName}`.trim() || contact.email
+      : (contactAssociation ? 'Associated contact' : 'No contact associated'),
+    service: properties.dealtype || 'Not specified',
+    amount: Number(properties.amount || 0),
+    pipelineId,
+    pipelineName: pipeline?.label || pipeline?.name || 'Sales pipeline',
+    stageId,
+    stage: stage?.label || displayHubSpotValue(stageId, 'Stage not set'),
+    stageProbability: Number.isFinite(probability) ? probability : 0,
+    stageClosed: String(stage?.metadata?.isClosed || '').toLowerCase() === 'true',
+    ownerId: properties.hubspot_owner_id || '',
+    owner: properties.hubspot_owner_id ? `HubSpot owner ${properties.hubspot_owner_id}` : 'Unassigned',
+    closeDate,
+    notes: properties.description || '',
+    createdAt: record.createdAt || '',
+    updatedAt: record.updatedAt || '',
+  };
+}
+
+let hubSpotDealsCache = null;
+let hubSpotDealsPromise = null;
+
+async function syncHubSpotDeals({ force = false } = {}) {
+  if (!force && hubSpotDealsCache) return hubSpotDealsCache;
+  if (!force && hubSpotDealsPromise) return hubSpotDealsPromise;
+
+  const syncPromise = (async () => {
+    const [companyResult, contactResult, metadataResponse] = await Promise.all([
+      syncHubSpotCompanies({ force }),
+      syncHubSpotContacts({ force }),
+      supabase.functions.invoke('hubspot-companies', { body: { action: 'dealMetadata' } }),
+    ]);
+
+    if (metadataResponse.error) {
+      throw new Error(metadataResponse.error.message || 'Unable to load HubSpot deal pipelines.');
+    }
+    if (!metadataResponse.data?.success) {
+      throw new Error(metadataResponse.data?.error || 'HubSpot deal pipeline lookup failed.');
+    }
+
+    const pipelines = metadataResponse.data.pipelines || [];
+    const pipelineById = new Map(pipelines.map((pipeline) => [String(pipeline.id), pipeline]));
+    const companyByHubSpotId = new Map(
+      companyResult.companies.map((company) => [String(company.hubspotId), company]),
+    );
+    const contactByHubSpotId = new Map(
+      contactResult.contacts.map((contact) => [String(contact.hubspotId), contact]),
+    );
+
+    const records = [];
+    let newlyRegistered = 0;
+    let after = null;
+    let pageCount = 0;
+    do {
+      const body = { action: 'syncDeals', limit: 100 };
+      if (after) body.after = after;
+      const { data, error } = await supabase.functions.invoke('hubspot-companies', { body });
+      if (error) throw new Error(error.message || 'Unable to reach the HubSpot Deals integration.');
+      if (!data?.success) throw new Error(data?.error || 'HubSpot Deals synchronization failed.');
+      if (Array.isArray(data.deals)) records.push(...data.deals);
+      newlyRegistered += Number(data.newlyRegistered || 0);
+      after = data.paging?.next?.after || data.nextAfter || null;
+      pageCount += 1;
+    } while (after && pageCount < 20);
+
+    return {
+      deals: records.map((record) => mapHubSpotDeal(record, companyByHubSpotId, contactByHubSpotId, pipelineById)),
+      contacts: contactResult.contacts,
+      pipelines,
+      newlyRegistered,
+      pageCount,
+      hasMore: Boolean(after),
+    };
+  })();
+
+  hubSpotDealsPromise = syncPromise;
+  try {
+    const result = await syncPromise;
+    hubSpotDealsCache = result;
+    return result;
+  } finally {
+    if (hubSpotDealsPromise === syncPromise) hubSpotDealsPromise = null;
+  }
+}
+
+async function callCommandCenter(action, payload = {}) {
+  const { data, error } = await supabase.functions.invoke("hubspot-companies", {
+    body: { action, ...payload },
+  });
+  if (error) throw new Error(error.message || `Unable to run ${action}.`);
+  if (!data?.success) throw new Error(data?.error || `${action} failed.`);
+  return data;
+}
+
+async function syncHubSpotActivities({ force = false } = {}) {
+  const [companyResult, contactResult] = await Promise.all([
+    syncHubSpotCompanies({ force }),
+    syncHubSpotContacts({ force }),
+  ]);
+  const records = [];
+  let newlyRegistered = 0;
+  let cursor = null;
+  let pageCount = 0;
+  do {
+    const result = await callCommandCenter("syncActivities", {
+      limit: 100,
+      ...(cursor ? { after: cursor } : {}),
+    });
+    records.push(...(result.activities || []));
+    newlyRegistered += Number(result.newlyRegistered || 0);
+    cursor = result.paging?.next?.after || null;
+    pageCount += 1;
+  } while (cursor && pageCount < 20);
+
+  const companyByHubSpotId = new Map(companyResult.companies.map((item) => [String(item.hubspotId), item]));
+  const contactByHubSpotId = new Map(contactResult.contacts.map((item) => [String(item.hubspotId), item]));
+  return {
+    activities: records.map((record) => mapHubSpotActivity(record, companyByHubSpotId, contactByHubSpotId)),
+    newlyRegistered,
+    pageCount,
+    hasMore: Boolean(cursor),
+    companies: companyResult.companies,
+    contacts: contactResult.contacts,
+  };
+}
+
+function formatINR(value) {
+  return new Intl.NumberFormat("en-IN", {
+    style: "currency",
+    currency: "INR",
+    maximumFractionDigits: 0,
+  }).format(Number(value) || 0);
+}
+
 function Dashboard() {
-  const [companies, setCompanies] = useState([]);
+  const [data, setData] = useState({ companies: [], contacts: [], deals: [], activities: [], clients: [] });
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [error, setError] = useState("");
-  const [syncMessage, setSyncMessage] = useState("");
+  const [errors, setErrors] = useState([]);
 
-  async function loadDashboard({ showRefresh = false } = {}) {
-    if (showRefresh) setRefreshing(true);
-    else setLoading(true);
-    setError("");
-    setSyncMessage("");
-
-    try {
-      const result = await syncHubSpotCompanies({ force: showRefresh });
-      setCompanies(result.companies);
-      setSyncMessage(
-        `${result.companies.length} HubSpot companies loaded · ${result.newlyRegistered} new Pinbirds IDs assigned` +
-        (result.hasMore ? " · Showing first 2,000 records; more pages remain" : "")
-      );
-    } catch (loadError) {
-      console.error("Dashboard HubSpot sync failed:", loadError);
-      setError(loadError.message || "Could not load live HubSpot companies.");
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
-    }
+  async function load(showRefresh = false) {
+    if (showRefresh) setRefreshing(true); else setLoading(true);
+    setErrors([]);
+    const tasks = await Promise.allSettled([
+      syncHubSpotCompanies({ force: showRefresh }),
+      syncHubSpotContacts({ force: showRefresh }),
+      syncHubSpotDeals({ force: showRefresh }),
+      syncHubSpotActivities({ force: showRefresh }),
+      callCommandCenter("clientList"),
+    ]);
+    const next = { companies: [], contacts: [], deals: [], activities: [], clients: [] };
+    const nextErrors = [];
+    const keys = ["companies", "contacts", "deals", "activities", "clients"];
+    tasks.forEach((result, index) => {
+      if (result.status === "rejected") {
+        nextErrors.push(`${keys[index]}: ${result.reason?.message || "could not load"}`);
+        return;
+      }
+      const value = result.value;
+      if (index === 0) next.companies = value.companies || [];
+      if (index === 1) next.contacts = value.contacts || [];
+      if (index === 2) next.deals = value.deals || [];
+      if (index === 3) next.activities = value.activities || [];
+      if (index === 4) next.clients = value.clients || [];
+    });
+    setData(next);
+    setErrors(nextErrors);
+    setLoading(false);
+    setRefreshing(false);
   }
 
-  useEffect(() => {
-    let active = true;
-    syncHubSpotCompanies()
-      .then((result) => {
-        if (!active) return;
-        setCompanies(result.companies);
-        setSyncMessage(
-          `${result.companies.length} HubSpot companies loaded · ${result.newlyRegistered} new Pinbirds IDs assigned` +
-          (result.hasMore ? " · Showing first 2,000 records; more pages remain" : "")
-        );
-      })
-      .catch((loadError) => {
-        if (!active) return;
-        console.error("Dashboard HubSpot sync failed:", loadError);
-        setError(loadError.message || "Could not load live HubSpot companies.");
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => { active = false; };
-  }, []);
+  useEffect(() => { Promise.resolve().then(() => load(false)); }, []);
 
-  const highPriority = companies.filter((company) => company.priority === "High").length;
-  const unassignedIndustry = companies.filter((company) => company.industry === "Unassigned").length;
-  const industryCounts = Object.entries(
-    companies.reduce((counts, company) => {
-      const industry = company.industry || "Unassigned";
-      counts[industry] = (counts[industry] || 0) + 1;
-      return counts;
-    }, {})
-  ).sort((a, b) => b[1] - a[1]).slice(0, 6);
-
+  const openDeals = data.deals.filter((deal) => !deal.stageClosed && !["Closed Won", "Closed Lost"].includes(deal.stage));
+  const openValue = openDeals.reduce((sum, deal) => sum + Number(deal.amount || 0), 0);
+  const activeClients = data.clients.filter((client) => client.status === "Active");
+  const monthlyRevenue = activeClients.reduce((sum, client) => sum + Number(client.monthly_retainer || 0), 0);
+  const overdueTasks = data.activities.filter((activity) => activity.status !== "Completed" && activity.dueDate && activity.dueDate < getActivityDateOffset(0)).length;
   const metricCards = [
-    { title: "HubSpot Businesses", value: loading ? "—" : companies.length, detail: "Live company records", icon: Building2 },
-    { title: "High Priority", value: loading ? "—" : highPriority, detail: "Based on prospect priority", icon: Star },
-    { title: "Industry Unassigned", value: loading ? "—" : unassignedIndustry, detail: "Records needing classification", icon: Network },
-    { title: "Contacts / Deals", value: "—", detail: "Integration permissions not enabled", icon: Users },
+    { title: "HubSpot Businesses", value: data.companies.length, detail: "Live company records", icon: Building2 },
+    { title: "HubSpot Contacts", value: data.contacts.length, detail: "Live contact records", icon: Users },
+    { title: "Open Deal Value", value: formatINR(openValue), detail: `${openDeals.length} open opportunities`, icon: BriefcaseBusiness },
+    { title: "Active Clients", value: activeClients.length, detail: `${formatINR(monthlyRevenue)} monthly retainers recorded`, icon: Handshake },
   ];
+  const industryCounts = Object.entries(data.companies.reduce((counts, company) => {
+    const key = company.industry || "Unassigned";
+    counts[key] = (counts[key] || 0) + 1;
+    return counts;
+  }, {})).sort((a, b) => b[1] - a[1]).slice(0, 6);
 
   return (
     <div className="page-content">
       <div className="page-heading">
-        <div>
-          <div className="eyebrow">SECTION 01 / LIVE OVERVIEW</div>
-          <h1>Agency overview<span>.</span></h1>
-          <p>Live company data from HubSpot with Pinbirds ID synchronization.</p>
-        </div>
-        <div className="heading-actions">
-          <span className="panel-tag">{error ? "SYNC ISSUE" : loading ? "CONNECTING" : "HUBSPOT CONNECTED"}</span>
-          <button className="button-secondary" onClick={() => loadDashboard({ showRefresh: true })} disabled={loading || refreshing}>
-            {refreshing ? "Refreshing…" : "Refresh HubSpot"}
-          </button>
-        </div>
+        <div><div className="eyebrow">SECTION 01 / LIVE OVERVIEW</div><h1>Agency overview<span>.</span></h1><p>Live CRM records and Pinbirds operational data.</p></div>
+        <div className="heading-actions"><span className="panel-tag">{errors.length ? "PARTIAL SYNC" : loading ? "CONNECTING" : "LIVE DATA"}</span><button className="button-secondary" onClick={() => load(true)} disabled={loading || refreshing}>{refreshing ? "Refreshing…" : "Refresh all data"}</button></div>
       </div>
-
-      {error && <div className="integration-alert" role="alert">HubSpot sync failed: {error}</div>}
-      {syncMessage && <p className="small-disclaimer">{syncMessage}</p>}
-
+      {errors.length > 0 && <div className="integration-alert" role="alert">Some integrations could not load: {errors.join(" · ")}</div>}
       <div className="metrics-grid">
-        {metricCards.map((metric) => {
-          const Icon = metric.icon;
-          return (
-            <div className="metric-card" key={metric.title}>
-              <div className="metric-top"><span>{metric.title}</span><Icon size={18} /></div>
-              <div className="metric-value">{metric.value}</div>
-              <div className="metric-detail">{metric.detail}</div>
-            </div>
-          );
-        })}
+        {metricCards.map((metric) => { const Icon = metric.icon; return <div className="metric-card" key={metric.title}><div className="metric-top"><span>{metric.title}</span><Icon size={18} /></div><div className="metric-value">{loading ? "—" : metric.value}</div><div className="metric-detail">{metric.detail}</div></div>; })}
       </div>
-
       <div className="dashboard-grid">
-        <section className="panel industry-panel">
-          <div className="panel-heading">
-            <div><span className="eyebrow">HUBSPOT COMPANY DATA</span><h2>Businesses by industry</h2></div>
-            <span className="panel-tag">LIVE DATA</span>
-          </div>
-          {loading ? <p className="empty-message">Loading company records…</p> : industryCounts.length ? (
-            <div className="industry-list">
-              {industryCounts.map(([industry, count]) => (
-                <div className="industry-item" key={industry}>
-                  <div className="industry-label"><span>{industry}</span><strong>{count}</strong></div>
-                  <div className="progress-track"><div className="progress-fill" style={{ width: `${companies.length ? (count / companies.length) * 100 : 0}%` }} /></div>
-                </div>
-              ))}
-            </div>
-          ) : <p className="empty-message">No company records returned by HubSpot.</p>}
+        <section className="panel industry-panel"><div className="panel-heading"><div><span className="eyebrow">HUBSPOT COMPANY DATA</span><h2>Businesses by industry</h2></div><span className="panel-tag">LIVE</span></div>
+          {loading ? <p className="empty-message">Loading CRM records…</p> : industryCounts.length ? <div className="industry-list">{industryCounts.map(([industry, count]) => <div className="industry-item" key={industry}><div className="industry-label"><span>{industry}</span><strong>{count}</strong></div><div className="progress-track"><div className="progress-fill" style={{ width: `${data.companies.length ? count / data.companies.length * 100 : 0}%` }} /></div></div>)}</div> : <p className="empty-message">No companies returned by HubSpot.</p>}
         </section>
-
-        <section className="panel activity-panel">
-          <div className="panel-heading">
-            <div><span className="eyebrow">INTEGRATION COVERAGE</span><h2>Connected systems</h2></div>
-          </div>
-          <div className="integration-status-list">
-            <div><span className="integration-status-dot online" /><strong>HubSpot Companies</strong><span>Connected</span></div>
-            <div><span className="integration-status-dot online" /><strong>Supabase Auth</strong><span>Connected</span></div>
-            <div><span className="integration-status-dot offline" /><strong>HubSpot Contacts & Deals</strong><span>Not enabled</span></div>
-            <div><span className="integration-status-dot offline" /><strong>Google / Social APIs</strong><span>Not connected</span></div>
-          </div>
-          <p className="small-disclaimer">The current HubSpot service key has company read/write and company schema read scopes only. Other CRM modules are not represented as live data.</p>
-        </section>
+        <section className="panel activity-panel"><div className="panel-heading"><div><span className="eyebrow">OPERATIONS</span><h2>Current workload</h2></div><span className="panel-tag">LIVE</span></div><div className="integration-status-list"><div><span className="integration-status-dot online" /><strong>HubSpot CRM</strong><span>Connected</span></div><div><span className="integration-status-dot online" /><strong>Supabase</strong><span>Connected</span></div><div><span className="integration-status-dot online" /><strong>Follow-ups</strong><span>{data.activities.length} tasks</span></div><div><span className={overdueTasks ? "integration-status-dot offline" : "integration-status-dot online"} /><strong>Overdue tasks</strong><span>{overdueTasks}</span></div><div><span className="integration-status-dot offline" /><strong>Instagram Business Discovery</strong><span>Needs Meta token</span></div></div></section>
       </div>
-
-      <section className="panel activity-panel">
-        <div className="panel-heading">
-          <div><span className="eyebrow">LATEST HUBSPOT RECORDS</span><h2>Recently returned businesses</h2></div>
-          <span className="panel-tag">{loading ? "LOADING" : `${Math.min(companies.length, 8)} SHOWN`}</span>
-        </div>
-        <div className="table-scroll">
-          <table>
-            <thead><tr><th>BUSINESS</th><th>PINBIRDS ID</th><th>INDUSTRY</th><th>PRIORITY</th><th>LEAD STATUS</th></tr></thead>
-            <tbody>
-              {companies.slice(0, 8).map((company) => (
-                <tr key={company.hubspotId}>
-                  <td className="company-cell">{company.name}</td>
-                  <td>{company.pbId || "Pending"}</td>
-                  <td>{company.industry}</td>
-                  <td>{company.priority}</td>
-                  <td>{company.status}</td>
-                </tr>
-              ))}
-              {!loading && companies.length === 0 && <tr><td colSpan="5"><div className="empty-message">No live HubSpot company records are available.</div></td></tr>}
-            </tbody>
-          </table>
-        </div>
-      </section>
+      <section className="panel activity-panel"><div className="panel-heading"><div><span className="eyebrow">LATEST CRM RECORDS</span><h2>Recently returned businesses</h2></div><span className="panel-tag">{data.companies.length} COMPANIES</span></div><div className="table-scroll"><table><thead><tr><th>BUSINESS</th><th>PINBIRDS ID</th><th>INDUSTRY</th><th>PRIORITY</th><th>LEAD STATUS</th></tr></thead><tbody>{data.companies.slice(0, 8).map((company) => <tr key={company.hubspotId}><td className="company-cell">{company.name}</td><td>{company.pbId || "Pending"}</td><td>{company.industry}</td><td>{company.priority}</td><td>{company.status}</td></tr>)}{!loading && data.companies.length === 0 && <tr><td colSpan="5"><div className="empty-message">No live HubSpot companies available.</div></td></tr>}</tbody></table></div></section>
     </div>
   );
 }
-
-const prospects = [
-  {
-    id: "PB-CMP-DEMO-0001",
-    name: "ABC Skin & Hair Clinic",
-    industry: "Healthcare",
-    subIndustry: "Skin, Hair & Aesthetic Clinics",
-    city: "Pune, Maharashtra",
-    rating: "4.7",
-    reviews: "325",
-    priority: "High",
-    status: "New",
-    website: "abcskin.example",
-    contact: {
-      name: "Dr. Anaya Kulkarni",
-      title: "Clinic Owner",
-      phone: "+91 90000 10001",
-      email: "anaya@example.test",
-    },
-    services: ["Social Media Management", "Reels Production"],
-    instagram: "@abcskinclinic",
-    followers: "12.5K",
-    lastPost: "6 days ago",
-    research:
-      "The clinic has an established social presence but inconsistent short-form content. Professional reels and regular content planning may be useful opportunities.",
-  },
-  {
-    id: "PB-CMP-DEMO-0002",
-    name: "Bright Dental Studio",
-    industry: "Healthcare",
-    subIndustry: "Dental Clinics",
-    city: "Pune, Maharashtra",
-    rating: "4.5",
-    reviews: "218",
-    priority: "Medium",
-    status: "Contacted",
-    website: "brightdental.example",
-    contact: {
-      name: "Dr. Rahul Patil",
-      title: "Founder",
-      phone: "+91 90000 10002",
-      email: "rahul@example.test",
-    },
-    services: ["Creative & Content", "Social Media Marketing"],
-    instagram: "@brightdental",
-    followers: "8.2K",
-    lastPost: "3 days ago",
-    research:
-      "The business has regular social activity. Potential opportunities include professional video production and stronger promotional creatives.",
-  },
-  {
-    id: "PB-CMP-DEMO-0003",
-    name: "Urban Skin Studio",
-    industry: "Beauty & Wellness",
-    subIndustry: "Beauty Clinics",
-    city: "Mumbai, Maharashtra",
-    rating: "4.8",
-    reviews: "410",
-    priority: "High",
-    status: "Follow-up",
-    website: "urbanskin.example",
-    contact: {
-      name: "Dr. Neha Shah",
-      title: "Director",
-      phone: "+91 90000 10003",
-      email: "neha@example.test",
-    },
-    services: ["AI Creative", "Performance Marketing"],
-    instagram: "@urbanskinstudio",
-    followers: "18.4K",
-    lastPost: "Yesterday",
-    research:
-      "A strong visual brand with potential for campaign creatives, paid advertising and promotional video production.",
-  },
-];
 
 function CallingWorkspace() {
-  const [selectedId, setSelectedId] = useState(prospects[0].id);
+  const [companies, setCompanies] = useState([]);
+  const [contacts, setContacts] = useState([]);
   const [search, setSearch] = useState("");
-  const [outcome, setOutcome] = useState("Connected");
-  const [notes, setNotes] = useState("");
-  const [followUp, setFollowUp] = useState("");
-  const [logs, setLogs] = useState([]);
+  const [selectedId, setSelectedId] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
   const [message, setMessage] = useState("");
+  const [showForm, setShowForm] = useState(false);
+  const [form, setForm] = useState({ contactHubSpotId: "", subject: "Call follow-up", dueDate: getActivityDateOffset(1), notes: "" });
 
-  const selected = prospects.find((item) => item.id === selectedId);
-
-  const filtered = prospects.filter((item) =>
-    `${item.name} ${item.contact.name} ${item.industry}`
-      .toLowerCase()
-      .includes(search.toLowerCase())
-  );
-
-  function saveCall() {
-    if (!notes.trim()) {
-      setMessage("Please enter the conversation notes first.");
-      return;
-    }
-
-    setLogs((previous) => [
-      {
-        company: selected.name,
-        outcome,
-        notes,
-        followUp,
-        time: new Date().toLocaleString("en-IN"),
-      },
-      ...previous,
-    ]);
-
-    setNotes("");
-    setMessage("Demo call activity recorded successfully.");
+  async function load() {
+    setLoading(true); setError("");
+    try {
+      const [companyResult, contactResult] = await Promise.all([syncHubSpotCompanies(), syncHubSpotContacts()]);
+      setCompanies(companyResult.companies); setContacts(contactResult.contacts);
+      setSelectedId((current) => companyResult.companies.some((item) => item.hubspotId === current) ? current : companyResult.companies[0]?.hubspotId || "");
+    } catch (err) { setError(err.message || "Could not load HubSpot prospect queue."); }
+    finally { setLoading(false); }
+  }
+  useEffect(() => { Promise.resolve().then(() => load()); }, []);
+  const selected = companies.find((item) => item.hubspotId === selectedId) || null;
+  const linkedContacts = selected ? contacts.filter((contact) => contact.companyHubSpotId === selected.hubspotId) : [];
+  const filtered = companies.filter((item) => `${item.name} ${item.industry} ${item.city} ${item.phone}`.toLowerCase().includes(search.toLowerCase()));
+  async function createFollowUp(event) {
+    event.preventDefault(); setMessage(""); setError("");
+    try {
+      const timestamp = new Date(`${form.dueDate}T10:00:00`).getTime();
+      await callCommandCenter("createActivity", { properties: { hs_task_subject: form.subject || "Call follow-up", hs_task_body: form.notes, hs_task_type: "CALL", hs_task_status: "NOT_STARTED", hs_task_priority: "MEDIUM", hs_timestamp: String(timestamp) }, companyId: selected?.hubspotId || undefined, contactId: form.contactHubSpotId || undefined });
+      setMessage("Call follow-up created in HubSpot."); setShowForm(false); setForm({ contactHubSpotId: "", subject: "Call follow-up", dueDate: getActivityDateOffset(1), notes: "" });
+    } catch (err) { setError(err.message || "Could not create follow-up."); }
   }
 
-  return (
-    <div className="page-content calling-page">
-      <div className="calling-header">
-        <div>
-          <div className="eyebrow">SECTION 02 / SALES OPERATIONS</div>
-          <h1>Calling Workspace<span>.</span></h1>
-          <p>Research businesses, manage conversations and schedule follow-ups.</p>
-        </div>
-
-        <span className="panel-tag">DEMO DATA</span>
-      </div>
-
-      <div className="calling-layout">
-
-        {/* LEFT: PROSPECT QUEUE */}
-        <section className="panel prospect-queue">
-          <div className="panel-heading">
-            <div>
-              <span className="eyebrow">YOUR PROSPECTS</span>
-              <h2>Calling queue</h2>
-            </div>
-            <span className="queue-count">{filtered.length}</span>
-          </div>
-
-          <div className="queue-search">
-            <Search size={16} />
-            <input
-              placeholder="Search prospects..."
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-            />
-          </div>
-
-          <div className="queue-filter">
-            <Filter size={14} />
-            Priority prospects
-          </div>
-
-          <div className="prospect-list">
-            {filtered.map((prospect) => (
-              <button
-                key={prospect.id}
-                onClick={() => {
-                  setSelectedId(prospect.id);
-                  setMessage("");
-                }}
-                className={`prospect-row ${
-                  selectedId === prospect.id ? "selected" : ""
-                }`}
-              >
-                <div className="prospect-initial">
-                  {prospect.name.charAt(0)}
-                </div>
-
-                <div className="prospect-info">
-                  <strong>{prospect.name}</strong>
-                  <span>{prospect.industry}</span>
-                  <small>{prospect.city}</small>
-                  <div className="prospect-meta">
-                    <span>{prospect.status}</span>
-                    <span className={`priority ${prospect.priority.toLowerCase()}`}>
-                      {prospect.priority}
-                    </span>
-                  </div>
-                </div>
-              </button>
-            ))}
-
-            {filtered.length === 0 && (
-              <p className="empty-message">No matching prospects found.</p>
-            )}
-          </div>
-        </section>
-
-        {/* CENTRE: BUSINESS INTELLIGENCE */}
-        <section className="panel business-intelligence">
-          <div className="eyebrow">BUSINESS INTELLIGENCE</div>
-
-          <div className="business-title">
-            <div>
-              <h2>{selected.name}</h2>
-              <p>{selected.subIndustry}</p>
-            </div>
-            <span className={`priority ${selected.priority.toLowerCase()}`}>
-              {selected.priority} Priority
-            </span>
-          </div>
-
-          <div className="business-facts">
-            <div>
-              <span>INDUSTRY</span>
-              <strong>{selected.industry}</strong>
-            </div>
-            <div>
-              <span>LOCATION</span>
-              <strong>{selected.city}</strong>
-            </div>
-            <div>
-              <span>GOOGLE RATING</span>
-              <strong>★ {selected.rating} / 5</strong>
-            </div>
-            <div>
-              <span>REVIEWS</span>
-              <strong>{selected.reviews}</strong>
-            </div>
-          </div>
-
-          <div className="profile-section">
-            <div className="section-title">
-              <Globe size={16} />
-              Business information
-            </div>
-
-            <div className="detail-line">
-              <span>Website</span>
-              <strong>{selected.website}</strong>
-            </div>
-
-            <div className="detail-line">
-              <span>Prospect ID</span>
-              <strong>{selected.id}</strong>
-            </div>
-          </div>
-
-          <div className="profile-section">
-            <div className="section-title">
-              <Users size={16} />
-              Decision maker
-            </div>
-
-            <div className="contact-card">
-              <div className="prospect-initial">
-                {selected.contact.name.charAt(0)}
-              </div>
-              <div>
-                <strong>{selected.contact.name}</strong>
-                <span>{selected.contact.title}</span>
-                <span>{selected.contact.phone}</span>
-                <span>{selected.contact.email}</span>
-              </div>
-            </div>
-          </div>
-
-          <div className="profile-section">
-            <div className="section-title">
-              <Share2 size={16} />
-              Social intelligence
-            </div>
-
-            <div className="social-card">
-              <div>
-                <span>INSTAGRAM PROFILE</span>
-                <strong>{selected.instagram}</strong>
-              </div>
-              <div>
-                <span>FOLLOWERS</span>
-                <strong>{selected.followers}</strong>
-              </div>
-              <div>
-                <span>LAST POST</span>
-                <strong>{selected.lastPost}</strong>
-              </div>
-            </div>
-          </div>
-
-          <div className="profile-section">
-            <div className="section-title">
-              <CheckCircle2 size={16} />
-              Potential services
-            </div>
-
-            <div className="service-tags">
-              {selected.services.map((service) => (
-                <span key={service}>{service}</span>
-              ))}
-            </div>
-          </div>
-
-          <div className="research-box">
-            <span>INITIAL MARKETING OBSERVATION</span>
-            <p>{selected.research}</p>
-          </div>
-          <p className="small-disclaimer">
-            All business information and metrics above are fictional demonstration data.
-          </p>
-        </section>
-
-        {/* RIGHT: CALL MANAGEMENT */}
-        <section className="panel call-management">
-          <div className="eyebrow">INTERACTION MANAGEMENT</div>
-          <h2>Record a call</h2>
-          <p className="call-subtitle">
-            Record the outcome and decide the next action.
-          </p>
-
-          <label className="call-field">
-            Call outcome
-            <select
-              value={outcome}
-              onChange={(e) => setOutcome(e.target.value)}
-            >
-              <option>Connected</option>
-              <option>No Answer</option>
-              <option>Busy</option>
-              <option>Interested</option>
-              <option>Not Interested</option>
-              <option>Call Back Requested</option>
-            </select>
-          </label>
-
-          <label className="call-field">
-            Conversation notes
-            <textarea
-              rows={7}
-              value={notes}
-              onChange={(e) => setNotes(e.target.value)}
-              placeholder="What did the prospect say? What services are they interested in? What should happen next?"
-            />
-          </label>
-
-          <label className="call-field">
-            Next follow-up date
-            <input
-              type="date"
-              value={followUp}
-              onChange={(e) => setFollowUp(e.target.value)}
-            />
-          </label>
-
-          <button className="save-call-button" onClick={saveCall}>
-            <PhoneCall size={16} />
-            Save call activity
-          </button>
-
-          {message && (
-            <div className="call-message">{message}</div>
-          )}
-
-          <div className="call-history">
-            <div className="section-title">
-              <Clock3 size={15} />
-              Recent demo interactions
-            </div>
-
-            {logs.length === 0 ? (
-              <p className="empty-message">
-                No new interactions recorded in this session.
-              </p>
-            ) : (
-              logs.map((log, index) => (
-                <div className="log-item" key={index}>
-                  <strong>{log.outcome} · {log.company}</strong>
-                  <p>{log.notes}</p>
-                  <small>{log.time}</small>
-                  {log.followUp && <small>Follow-up: {log.followUp}</small>}
-                </div>
-              ))
-            )}
-          </div>
-        </section>
-      </div>
-    </div>
-  );
+  return <div className="page-content calling-page"><div className="page-heading"><div><div className="eyebrow">SECTION 02 / SALES OPERATIONS</div><h1>Calling Workspace<span>.</span></h1><p>Call real HubSpot prospects and schedule the next action.</p></div><button className="button-secondary" onClick={() => load()} disabled={loading}>{loading ? "Loading…" : "Refresh prospects"}</button></div>
+    {error && <div className="integration-alert" role="alert">{error}</div>}{message && <div className="integration-success" role="status">{message}</div>}
+    <div className="calling-layout"><section className="panel prospect-queue"><div className="panel-heading"><div><span className="eyebrow">HUBSPOT PROSPECTS</span><h2>Calling queue</h2></div><span className="queue-count">{filtered.length}</span></div><div className="queue-search"><Search size={16}/><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search live companies…"/></div><div className="prospect-list">{filtered.map((company) => <button key={company.hubspotId} className={`prospect-row ${selectedId === company.hubspotId ? "selected" : ""}`} onClick={() => setSelectedId(company.hubspotId)}><div className="prospect-initial">{company.name.charAt(0)}</div><div className="prospect-info"><strong>{company.name}</strong><span>{company.industry}</span><small>{company.city}</small><div className="prospect-meta"><span>{company.status}</span><span className={`priority ${(company.priority || "unassigned").toLowerCase()}`}>{company.priority}</span></div></div></button>)}{!loading && filtered.length === 0 && <p className="empty-message">No matching HubSpot companies.</p>}</div></section>
+      <section className="panel business-intelligence">{selected ? <><div className="eyebrow">LIVE BUSINESS RECORD</div><div className="business-title"><div><h2>{selected.name}</h2><p>{selected.subIndustry} · {selected.city}</p></div><span className="panel-tag">{selected.pbId}</span></div><div className="business-facts"><div><span>INDUSTRY</span><strong>{selected.industry}</strong></div><div><span>PHONE</span><strong>{selected.phone || "Not set"}</strong></div><div><span>WEBSITE</span><strong>{selected.website || "Not set"}</strong></div><div><span>PRIORITY</span><strong>{selected.priority}</strong></div><div><span>LEAD STATUS</span><strong>{selected.status}</strong></div></div><h3>Associated contacts</h3>{linkedContacts.length ? linkedContacts.map((contact) => <div className="cc-contact-row" key={contact.hubspotId}><strong>{`${contact.firstName} ${contact.lastName}`.trim() || contact.email || "Contact"}</strong><span>{contact.jobTitle || "Role not set"}</span><span>{contact.phone || "Phone not set"}</span>{contact.phone && <a href={`tel:${contact.phone.replace(/[^+\d]/g, "")}`}>Call</a>}</div>) : <p className="empty-message">No associated HubSpot contacts found.</p>}<div className="business-form-actions"><a className="button-secondary" href={selected.phone && selected.phone !== "Not set" ? `tel:${selected.phone.replace(/[^+\d]/g, "")}` : undefined}>Call business</a><button className="button-primary" onClick={() => setShowForm(true)}>Schedule follow-up</button></div></> : <p className="empty-message">{loading ? "Loading live prospects…" : "Select a company from the calling queue."}</p>}</section></div>
+    {showForm && <div className="business-modal-backdrop"><div className="business-modal"><div className="panel-heading"><div><span className="eyebrow">HUBSPOT TASK</span><h2>Schedule call follow-up</h2></div><button className="modal-close" onClick={() => setShowForm(false)}>×</button></div><form onSubmit={createFollowUp}><div className="business-form-grid"><label className="full-width-field">Subject<input value={form.subject} onChange={(event) => setForm({ ...form, subject: event.target.value })} required/></label><label>Associated contact<select value={form.contactHubSpotId} onChange={(event) => setForm({ ...form, contactHubSpotId: event.target.value })}><option value="">No contact</option>{linkedContacts.map((contact) => <option key={contact.hubspotId} value={contact.hubspotId}>{`${contact.firstName} ${contact.lastName}`.trim() || contact.email}</option>)}</select></label><label>Due date<input type="date" value={form.dueDate} onChange={(event) => setForm({ ...form, dueDate: event.target.value })} required/></label><label className="full-width-field">Notes<textarea rows="3" value={form.notes} onChange={(event) => setForm({ ...form, notes: event.target.value })}/></label></div><div className="business-form-actions"><button type="button" className="button-secondary" onClick={() => setShowForm(false)}>Cancel</button><button className="button-primary" type="submit">Create follow-up</button></div></form></div></div>}
+  </div>;
 }
-
-
 
 function Businesses() {
   const [businesses, setBusinesses] = useState([]);
@@ -857,262 +671,217 @@ function Businesses() {
 }
 
 
-const demoContacts = [
-  {
-    id: "PB-CON-DEMO-0001",
-    firstName: "Anaya",
-    lastName: "Kulkarni",
-    companyId: prospects[0].id,
-    jobTitle: "Clinic Owner",
-    email: "anaya@example.test",
-    phone: "+91 90000 10001",
-    whatsapp: "+91 90000 10001",
-    owner: "Prasad",
-    decisionMaker: true,
-    leadStatus: "New",
-    source: "Google Maps",
-    preferredChannel: "WhatsApp",
-  },
-  {
-    id: "PB-CON-DEMO-0002",
-    firstName: "Rahul",
-    lastName: "Patil",
-    companyId: prospects[1].id,
-    jobTitle: "Founder",
-    email: "rahul@example.test",
-    phone: "+91 90000 10002",
-    whatsapp: "+91 90000 10002",
-    owner: "Prasad",
-    decisionMaker: true,
-    leadStatus: "Contacted",
-    source: "Instagram",
-    preferredChannel: "Phone Call",
-  },
-  {
-    id: "PB-CON-DEMO-0003",
-    firstName: "Neha",
-    lastName: "Shah",
-    companyId: prospects[2].id,
-    jobTitle: "Director",
-    email: "neha@example.test",
-    phone: "+91 90000 10003",
-    whatsapp: "+91 90000 10003",
-    owner: "Vedant",
-    decisionMaker: true,
-    leadStatus: "Follow-up",
-    source: "Referral",
-    preferredChannel: "Email",
-  },
-];
-
 function Contacts() {
-  const [contacts, setContacts] = useState(demoContacts);
+  const [contacts, setContacts] = useState([]);
+  const [companies, setCompanies] = useState([]);
   const [search, setSearch] = useState("");
   const [companyFilter, setCompanyFilter] = useState("All");
-  const [selectedId, setSelectedId] = useState(demoContacts[0].id);
+  const [selectedId, setSelectedId] = useState("");
   const [showForm, setShowForm] = useState(false);
-
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [syncMessage, setSyncMessage] = useState("");
   const [form, setForm] = useState({
     firstName: "",
     lastName: "",
-    companyId: prospects[0]?.id || "",
+    companyId: "",
     jobTitle: "",
     email: "",
     phone: "",
     whatsapp: "",
-    owner: "Prasad",
-    decisionMaker: true,
-    preferredChannel: "WhatsApp",
   });
 
-  const selectedContact =
-    contacts.find((contact) => contact.id === selectedId) || contacts[0];
+  async function loadContacts({ showRefresh = false } = {}) {
+    if (showRefresh) setRefreshing(true);
+    else setLoading(true);
+    setError("");
+    setSyncMessage("");
 
+    try {
+      const result = await syncHubSpotContacts({ force: showRefresh });
+      setContacts(result.contacts);
+      setCompanies(result.companies);
+      setSelectedId((current) => result.contacts.some((contact) => contact.id === current)
+        ? current
+        : (result.contacts[0]?.id || ""));
+      setSyncMessage(
+        `${result.contacts.length} live HubSpot contacts loaded · ${result.newlyRegistered} new Pinbirds IDs assigned` +
+        (result.hasMore ? " · First 2,000 records loaded" : "")
+      );
+    } catch (loadError) {
+      console.error("Contacts HubSpot sync failed:", loadError);
+      setError(loadError.message || "Could not load HubSpot contacts.");
+    } finally {
+      setLoading(false);
+      setRefreshing(false);
+    }
+  }
+
+  useEffect(() => {
+    let active = true;
+    syncHubSpotContacts()
+      .then((result) => {
+        if (!active) return;
+        setContacts(result.contacts);
+        setCompanies(result.companies);
+        setSelectedId(result.contacts[0]?.id || "");
+        setSyncMessage(
+          `${result.contacts.length} live HubSpot contacts loaded · ${result.newlyRegistered} new Pinbirds IDs assigned` +
+          (result.hasMore ? " · First 2,000 records loaded" : "")
+        );
+      })
+      .catch((loadError) => {
+        if (!active) return;
+        console.error("Contacts HubSpot sync failed:", loadError);
+        setError(loadError.message || "Could not load HubSpot contacts.");
+      })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, []);
+
+  const selectedContact = contacts.find((contact) => contact.id === selectedId) || null;
   const filteredContacts = contacts.filter((contact) => {
-    const company = prospects.find((item) => item.id === contact.companyId);
-
     const searchText = [
       contact.firstName,
       contact.lastName,
       contact.jobTitle,
       contact.email,
-      company?.name || "",
+      contact.phone,
+      contact.companyName,
+      contact.hubspotId,
+      contact.pbId,
     ].join(" ").toLowerCase();
-
     const matchesSearch = searchText.includes(search.toLowerCase());
-    const matchesCompany =
-      companyFilter === "All" || contact.companyId === companyFilter;
-
+    const matchesCompany = companyFilter === "All" || contact.companyId === companyFilter;
     return matchesSearch && matchesCompany;
   });
-
-  const selectedCompany = selectedContact
-    ? prospects.find((item) => item.id === selectedContact.companyId)
-    : null;
+  const associatedCount = contacts.filter((contact) => contact.companyHubSpotId).length;
+  const newLeadCount = contacts.filter((contact) => /new|lead/i.test(contact.leadStatus)).length;
 
   function updateContactForm(event) {
-    const { name, value, type, checked } = event.target;
-
-    setForm((previous) => ({
-      ...previous,
-      [name]: type === "checkbox" ? checked : value,
-    }));
+    const { name, value } = event.target;
+    setForm((previous) => ({ ...previous, [name]: value }));
   }
 
-  function saveContact(event) {
+  async function saveContact(event) {
     event.preventDefault();
+    setSaving(true);
+    setError("");
 
-    const newContact = {
-      ...form,
-      id: `PB-CON-DEMO-${String(contacts.length + 1).padStart(4, "0")}`,
-      leadStatus: "New",
-      source: "Manual Entry",
+    const company = companies.find((item) => item.id === form.companyId);
+    const properties = {
+      firstname: form.firstName.trim(),
+      lastname: form.lastName.trim(),
+      jobtitle: form.jobTitle.trim(),
+      email: form.email.trim(),
+      phone: form.phone.trim(),
+      mobilephone: form.whatsapp.trim(),
     };
-
-    setContacts((previous) => [newContact, ...previous]);
-    setSelectedId(newContact.id);
-    setShowForm(false);
-
-    setForm({
-      firstName: "",
-      lastName: "",
-      companyId: prospects[0]?.id || "",
-      jobTitle: "",
-      email: "",
-      phone: "",
-      whatsapp: "",
-      owner: "Prasad",
-      decisionMaker: true,
-      preferredChannel: "WhatsApp",
+    Object.keys(properties).forEach((key) => {
+      if (!properties[key]) delete properties[key];
     });
+
+    try {
+      const { data, error: invokeError } = await supabase.functions.invoke("hubspot-companies", {
+        body: {
+          action: "createContact",
+          properties,
+          companyId: company?.hubspotId || "",
+        },
+      });
+      if (invokeError) throw new Error(invokeError.message || "Could not create the HubSpot contact.");
+      if (!data?.success) throw new Error(data?.error || "HubSpot contact creation failed.");
+
+      hubSpotContactsCache = null;
+      hubSpotContactsPromise = null;
+      hubSpotSyncCache = null;
+      hubSpotSyncPromise = null;
+      const refreshed = await syncHubSpotContacts({ force: true });
+      setContacts(refreshed.contacts);
+      setCompanies(refreshed.companies);
+      const createdId = String(data.contact?.id || "");
+      const created = refreshed.contacts.find((contact) => contact.hubspotId === createdId);
+      if (created) setSelectedId(created.id);
+      setSyncMessage(
+        `Contact created in HubSpot · ${data.contact?.pb_id || "Pinbirds ID assigned"}` +
+        (data.associationWarning ? ` · Company association warning: ${data.associationWarning}` : "")
+      );
+      setShowForm(false);
+      setForm({ firstName: "", lastName: "", companyId: "", jobTitle: "", email: "", phone: "", whatsapp: "" });
+    } catch (saveError) {
+      console.error("HubSpot contact creation failed:", saveError);
+      setError(saveError.message || "Could not save contact.");
+    } finally {
+      setSaving(false);
+    }
   }
 
   return (
     <div className="page-content contacts-page">
       <div className="page-heading">
         <div>
-          <div className="eyebrow">SECTION 04 / PEOPLE MANAGEMENT</div>
+          <div className="eyebrow">SECTION 04 / HUBSPOT CONTACT REGISTER</div>
           <h1>Contacts<span>.</span></h1>
-          <p>Manage business owners, decision-makers and professional relationships.</p>
+          <p>Live people records synchronized from HubSpot with Pinbirds contact IDs.</p>
         </div>
-
-        <button
-          className="button-primary"
-          onClick={() => setShowForm(true)}
-        >
-          <Plus size={16} /> Add contact
-        </button>
+        <div className="heading-actions">
+          <button className="button-secondary" onClick={() => loadContacts({ showRefresh: true })} disabled={loading || refreshing}>
+            {refreshing ? "Syncing…" : "Refresh / Sync"}
+          </button>
+          <a className="button-secondary" href="https://app.hubspot.com" target="_blank" rel="noreferrer">Open HubSpot <ArrowUpRight size={15} /></a>
+          <button className="button-primary" onClick={() => setShowForm(true)}><Plus size={16} /> Add contact</button>
+        </div>
       </div>
 
+      {error && <div className="integration-alert" role="alert">HubSpot Contacts: {error}</div>}
+      {syncMessage && <p className="small-disclaimer">{syncMessage}</p>}
+
       <div className="business-summary">
-        <div className="business-summary-card">
-          <span>TOTAL CONTACTS</span>
-          <strong>{contacts.length}</strong>
-        </div>
-        <div className="business-summary-card">
-          <span>DECISION-MAKERS</span>
-          <strong>{contacts.filter((c) => c.decisionMaker).length}</strong>
-        </div>
-        <div className="business-summary-card">
-          <span>ASSIGNED TO PRASAD</span>
-          <strong>{contacts.filter((c) => c.owner === "Prasad").length}</strong>
-        </div>
+        <div className="business-summary-card"><span>TOTAL CONTACTS</span><strong>{loading ? "—" : contacts.length}</strong></div>
+        <div className="business-summary-card"><span>ASSOCIATED WITH COMPANIES</span><strong>{loading ? "—" : associatedCount}</strong></div>
+        <div className="business-summary-card"><span>NEW / LEAD STAGE</span><strong>{loading ? "—" : newLeadCount}</strong></div>
       </div>
 
       <section className="panel businesses-table-panel">
         <div className="business-toolbar">
           <div className="business-search">
             <Search size={16} />
-            <input
-              placeholder="Search name, company, email..."
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-            />
+            <input placeholder="Search contacts, companies, email or HubSpot ID…" value={search} onChange={(event) => setSearch(event.target.value)} />
           </div>
-
-          <select
-            value={companyFilter}
-            onChange={(event) => setCompanyFilter(event.target.value)}
-          >
+          <select value={companyFilter} onChange={(event) => setCompanyFilter(event.target.value)}>
             <option value="All">All companies</option>
-            {prospects.map((company) => (
-              <option key={company.id} value={company.id}>
-                {company.name}
-              </option>
-            ))}
+            {companies.map((company) => <option key={company.id} value={company.id}>{company.name}</option>)}
           </select>
         </div>
 
         <div className="business-result-count">
-          Showing {filteredContacts.length} of {contacts.length} contacts
-          <span>DEMO DATA</span>
+          {loading ? "Loading HubSpot contacts…" : `Showing ${filteredContacts.length} of ${contacts.length} HubSpot contacts`}
+          <span>LIVE HUBSPOT DATA</span>
         </div>
 
         <div className="table-scroll">
           <table className="contacts-table">
-            <thead>
-              <tr>
-                <th>CONTACT</th>
-                <th>ASSOCIATED COMPANY</th>
-                <th>JOB TITLE</th>
-                <th>PHONE</th>
-                <th>CONTACT OWNER</th>
-                <th>DECISION MAKER</th>
-                <th>ACTION</th>
-              </tr>
-            </thead>
-
+            <thead><tr>
+              <th>CONTACT / PINBIRDS ID</th><th>ASSOCIATED COMPANY</th><th>JOB TITLE</th><th>EMAIL</th><th>PHONE</th><th>LEAD STATUS</th><th>ACTION</th>
+            </tr></thead>
             <tbody>
-              {filteredContacts.map((contact) => {
-                const company = prospects.find(
-                  (item) => item.id === contact.companyId
-                );
-
-                return (
-                  <tr
-                    key={contact.id}
-                    className={selectedId === contact.id ? "selected-business-row" : ""}
-                  >
-                    <td>
-                      <button
-                        className="business-name-button"
-                        onClick={() => setSelectedId(contact.id)}
-                      >
-                        <strong>{contact.firstName} {contact.lastName}</strong>
-                        <small>{contact.id}</small>
-                      </button>
-                    </td>
-
-                    <td>{company?.name || "Not associated"}</td>
-                    <td>{contact.jobTitle || "Not specified"}</td>
-                    <td>{contact.phone || "Not provided"}</td>
-                    <td>{contact.owner}</td>
-                    <td>
-                      <span className={`status ${contact.decisionMaker ? "status-completed" : "status-pending"}`}>
-                        {contact.decisionMaker ? "Yes" : "No"}
-                      </span>
-                    </td>
-                    <td>
-                      <button
-                        className="view-business-button"
-                        onClick={() => setSelectedId(contact.id)}
-                      >
-                        View →
-                      </button>
-                    </td>
-                  </tr>
-                );
-              })}
-
-              {filteredContacts.length === 0 && (
-                <tr>
-                  <td colSpan="7">
-                    <div className="empty-message">
-                      No contacts match your search.
-                    </div>
-                  </td>
+              {filteredContacts.map((contact) => (
+                <tr key={contact.id} className={selectedId === contact.id ? "selected-business-row" : ""}>
+                  <td><button className="business-name-button" onClick={() => setSelectedId(contact.id)}>
+                    <strong>{`${contact.firstName} ${contact.lastName}`.trim() || "Unnamed contact"}</strong>
+                    <small>{contact.pbId || "Pinbirds ID pending"} · HS {contact.hubspotId}</small>
+                  </button></td>
+                  <td>{contact.companyName}</td>
+                  <td>{contact.jobTitle || "Not set"}</td>
+                  <td>{contact.email || "Not set"}</td>
+                  <td>{contact.phone || "Not set"}</td>
+                  <td>{contact.leadStatus}</td>
+                  <td><button className="view-business-button" onClick={() => setSelectedId(contact.id)}>View →</button></td>
                 </tr>
-              )}
+              ))}
+              {!loading && filteredContacts.length === 0 && <tr><td colSpan="7"><div className="empty-message">{error ? "Contacts could not be loaded. Check the integration error above." : "No HubSpot contacts match this search or company filter."}</div></td></tr>}
             </tbody>
           </table>
         </div>
@@ -1122,50 +891,22 @@ function Contacts() {
         <section className="panel contact-detail-panel">
           <div className="panel-heading">
             <div>
-              <span className="eyebrow">CONTACT PROFILE / DEMO</span>
-              <h2>{selectedContact.firstName} {selectedContact.lastName}</h2>
-              <p>{selectedContact.jobTitle}</p>
+              <span className="eyebrow">CONTACT PROFILE / HUBSPOT RECORD</span>
+              <h2>{`${selectedContact.firstName} ${selectedContact.lastName}`.trim() || "Unnamed contact"}</h2>
+              <p>{selectedContact.jobTitle || "No job title specified"} · {selectedContact.pbId || "Pinbirds ID pending"}</p>
             </div>
-            <span className="panel-tag">DEMO RECORD</span>
+            <span className="panel-tag">LIVE RECORD</span>
           </div>
-
           <div className="business-detail-grid">
-            <div>
-              <span>ASSOCIATED COMPANY</span>
-              <strong>{selectedCompany?.name || "Not associated"}</strong>
-            </div>
-            <div>
-              <span>EMAIL</span>
-              <strong>{selectedContact.email || "Not provided"}</strong>
-            </div>
-            <div>
-              <span>PHONE</span>
-              <strong>{selectedContact.phone || "Not provided"}</strong>
-            </div>
-            <div>
-              <span>WHATSAPP</span>
-              <strong>{selectedContact.whatsapp || "Not provided"}</strong>
-            </div>
-            <div>
-              <span>CONTACT OWNER</span>
-              <strong>{selectedContact.owner}</strong>
-            </div>
-            <div>
-              <span>DECISION MAKER</span>
-              <strong>{selectedContact.decisionMaker ? "Yes" : "No"}</strong>
-            </div>
-            <div>
-              <span>LEAD STATUS</span>
-              <strong>{selectedContact.leadStatus}</strong>
-            </div>
-            <div>
-              <span>LEAD SOURCE</span>
-              <strong>{selectedContact.source}</strong>
-            </div>
-            <div>
-              <span>PREFERRED CHANNEL</span>
-              <strong>{selectedContact.preferredChannel}</strong>
-            </div>
+            <div><span>ASSOCIATED COMPANY</span><strong>{selectedContact.companyName}</strong></div>
+            <div><span>EMAIL</span><strong>{selectedContact.email || "Not set"}</strong></div>
+            <div><span>PHONE</span><strong>{selectedContact.phone || "Not set"}</strong></div>
+            <div><span>WHATSAPP / MOBILE</span><strong>{selectedContact.whatsapp || "Not set"}</strong></div>
+            <div><span>LEAD STATUS</span><strong>{selectedContact.leadStatus}</strong></div>
+            <div><span>HUBSPOT RECORD ID</span><strong>{selectedContact.hubspotId}</strong></div>
+            <div><span>ORIGINAL SOURCE</span><strong>{selectedContact.source}</strong></div>
+            <div><span>CREATED</span><strong>{selectedContact.createdAt ? new Date(selectedContact.createdAt).toLocaleDateString("en-IN") : "Not returned"}</strong></div>
+            <div><span>LAST UPDATED</span><strong>{selectedContact.updatedAt ? new Date(selectedContact.updatedAt).toLocaleDateString("en-IN") : "Not returned"}</strong></div>
           </div>
         </section>
       )}
@@ -1174,157 +915,28 @@ function Contacts() {
         <div className="business-modal-backdrop">
           <div className="business-modal">
             <div className="panel-heading">
-              <div>
-                <span className="eyebrow">NEW RECORD / DEMO</span>
-                <h2>Add a contact</h2>
-              </div>
-              <button
-                type="button"
-                className="modal-close"
-                onClick={() => setShowForm(false)}
-              >
-                ×
-              </button>
+              <div><span className="eyebrow">NEW HUBSPOT RECORD</span><h2>Add a contact</h2></div>
+              <button type="button" className="modal-close" onClick={() => setShowForm(false)}>×</button>
             </div>
-
             <form onSubmit={saveContact}>
               <div className="business-form-grid">
-                <label>
-                  First name *
-                  <input
-                    name="firstName"
-                    value={form.firstName}
-                    onChange={updateContactForm}
-                    required
-                    placeholder="Anaya"
-                  />
-                </label>
-
-                <label>
-                  Last name *
-                  <input
-                    name="lastName"
-                    value={form.lastName}
-                    onChange={updateContactForm}
-                    required
-                    placeholder="Kulkarni"
-                  />
-                </label>
-
-                <label>
-                  Associated company
-                  <select
-                    name="companyId"
-                    value={form.companyId}
-                    onChange={updateContactForm}
-                  >
-                    <option value="">No associated company</option>
-                    {prospects.map((company) => (
-                      <option key={company.id} value={company.id}>
-                        {company.name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
-                <label>
-                  Job title
-                  <input
-                    name="jobTitle"
-                    value={form.jobTitle}
-                    onChange={updateContactForm}
-                    placeholder="Clinic Owner"
-                  />
-                </label>
-
-                <label>
-                  Email
-                  <input
-                    type="email"
-                    name="email"
-                    value={form.email}
-                    onChange={updateContactForm}
-                    placeholder="name@example.com"
-                  />
-                </label>
-
-                <label>
-                  Phone
-                  <input
-                    name="phone"
-                    value={form.phone}
-                    onChange={updateContactForm}
-                    placeholder="+91..."
-                  />
-                </label>
-
-                <label>
-                  WhatsApp number
-                  <input
-                    name="whatsapp"
-                    value={form.whatsapp}
-                    onChange={updateContactForm}
-                    placeholder="+91..."
-                  />
-                </label>
-
-                <label>
-                  Contact owner
-                  <select
-                    name="owner"
-                    value={form.owner}
-                    onChange={updateContactForm}
-                  >
-                    <option>Prasad</option>
-                    <option>Vedant</option>
-                    <option>Shivam</option>
-                  </select>
-                </label>
-
-                <label>
-                  Preferred communication
-                  <select
-                    name="preferredChannel"
-                    value={form.preferredChannel}
-                    onChange={updateContactForm}
-                  >
-                    <option>WhatsApp</option>
-                    <option>Phone Call</option>
-                    <option>Email</option>
-                    <option>LinkedIn</option>
-                    <option>In-person</option>
-                    <option>No Preference</option>
-                  </select>
-                </label>
-
-                <label className="decision-maker-field">
-                  <input
-                    type="checkbox"
-                    name="decisionMaker"
-                    checked={form.decisionMaker}
-                    onChange={updateContactForm}
-                  />
-                  Decision-maker
-                </label>
+                <label>First name *<input name="firstName" value={form.firstName} onChange={updateContactForm} required placeholder="Anaya" /></label>
+                <label>Last name<input name="lastName" value={form.lastName} onChange={updateContactForm} placeholder="Kulkarni" /></label>
+                <label>Associated company<select name="companyId" value={form.companyId} onChange={updateContactForm}>
+                  <option value="">No associated company</option>
+                  {companies.map((company) => <option key={company.id} value={company.id}>{company.name}</option>)}
+                </select></label>
+                <label>Job title<input name="jobTitle" value={form.jobTitle} onChange={updateContactForm} placeholder="Founder / Clinic Owner" /></label>
+                <label>Email<input type="email" name="email" value={form.email} onChange={updateContactForm} placeholder="name@example.com" /></label>
+                <label>Phone<input name="phone" value={form.phone} onChange={updateContactForm} placeholder="+91..." /></label>
+                <label>WhatsApp / mobile<input name="whatsapp" value={form.whatsapp} onChange={updateContactForm} placeholder="+91..." /></label>
               </div>
-
               <div className="business-form-actions">
-                <button
-                  type="button"
-                  className="button-secondary"
-                  onClick={() => setShowForm(false)}
-                >
-                  Cancel
-                </button>
-                <button type="submit" className="button-primary">
-                  <Plus size={15} /> Save demo contact
-                </button>
+                <button type="button" className="button-secondary" onClick={() => setShowForm(false)}>Cancel</button>
+                <button type="submit" className="button-primary" disabled={saving}>{saving ? "Saving to HubSpot…" : <><Plus size={15} /> Create in HubSpot</>}</button>
               </div>
             </form>
-
-            <p className="small-disclaimer">
-              This record is temporary demonstration data. It is not saved to HubSpot or Supabase.
-            </p>
+            <p className="small-disclaimer">This creates a real HubSpot contact, optionally associates it with the selected company, and assigns a Pinbirds contact ID.</p>
           </div>
         </div>
       )}
@@ -1332,523 +944,65 @@ function Contacts() {
   );
 }
 
-
-const socialDemoProfiles = [
-  {
-    id: "PB-SOC-DEMO-0001",
-    companyId: prospects[0].id,
-    platform: "Instagram",
-    username: "@abcskinclinic",
-    profileUrl: "https://example.test/abcskinclinic",
-    followers: 12500,
-    following: 850,
-    totalPosts: 185,
-    lastPost: "14 Nov 2026",
-    engagement: 3.8,
-    averageViews: 5200,
-    lastUpdated: "20 Nov 2026",
-  },
-  {
-    id: "PB-SOC-DEMO-0002",
-    companyId: prospects[0].id,
-    platform: "Facebook",
-    username: "ABC Skin Clinic",
-    profileUrl: "https://example.test/abcskinclinic-facebook",
-    followers: 8400,
-    following: 0,
-    totalPosts: 142,
-    lastPost: "12 Nov 2026",
-    engagement: 2.4,
-    averageViews: 2100,
-    lastUpdated: "20 Nov 2026",
-  },
-  {
-    id: "PB-SOC-DEMO-0003",
-    companyId: prospects[1].id,
-    platform: "Instagram",
-    username: "@brightdental",
-    profileUrl: "https://example.test/brightdental",
-    followers: 8200,
-    following: 620,
-    totalPosts: 230,
-    lastPost: "17 Nov 2026",
-    engagement: 4.1,
-    averageViews: 4100,
-    lastUpdated: "20 Nov 2026",
-  },
-  {
-    id: "PB-SOC-DEMO-0004",
-    companyId: prospects[1].id,
-    platform: "YouTube",
-    username: "Bright Dental Studio",
-    profileUrl: "https://example.test/brightdental-youtube",
-    followers: 2400,
-    following: 0,
-    totalPosts: 48,
-    lastPost: "10 Nov 2026",
-    engagement: 3.2,
-    averageViews: 1800,
-    lastUpdated: "20 Nov 2026",
-  },
-  {
-    id: "PB-SOC-DEMO-0005",
-    companyId: prospects[2].id,
-    platform: "Instagram",
-    username: "@urbanskinstudio",
-    profileUrl: "https://example.test/urbanskinstudio",
-    followers: 18400,
-    following: 1100,
-    totalPosts: 315,
-    lastPost: "19 Nov 2026",
-    engagement: 4.6,
-    averageViews: 8700,
-    lastUpdated: "20 Nov 2026",
-  },
-  {
-    id: "PB-SOC-DEMO-0006",
-    companyId: prospects[2].id,
-    platform: "LinkedIn",
-    username: "Urban Skin Studio",
-    profileUrl: "https://example.test/urbanskin-linkedin",
-    followers: 1600,
-    following: 0,
-    totalPosts: 36,
-    lastPost: "15 Nov 2026",
-    engagement: 2.1,
-    averageViews: 950,
-    lastUpdated: "20 Nov 2026",
-  },
-];
 
 function SocialIntelligence() {
-  const [profiles, setProfiles] = useState(socialDemoProfiles);
+  const [companies, setCompanies] = useState([]);
+  const [profiles, setProfiles] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
   const [search, setSearch] = useState("");
-  const [platformFilter, setPlatformFilter] = useState("All");
-  const [selectedId, setSelectedId] = useState(socialDemoProfiles[0].id);
+  const [platform, setPlatform] = useState("All");
+  const [error, setError] = useState("");
+  const [message, setMessage] = useState("");
   const [showForm, setShowForm] = useState(false);
+  const [form, setForm] = useState({ companyHubSpotId: "", platform: "Instagram", username: "", profileUrl: "" });
 
-  const emptyForm = {
-    companyId: prospects[0]?.id || "",
-    platform: "Instagram",
-    username: "",
-    profileUrl: "",
-    followers: "",
-    following: "",
-    totalPosts: "",
-    lastPost: "",
-    engagement: "",
-    averageViews: "",
-  };
-
-  const [form, setForm] = useState(emptyForm);
-
-  const filteredProfiles = profiles.filter((profile) => {
-    const company = prospects.find((item) => item.id === profile.companyId);
-
-    const searchText = [
-      profile.username,
-      profile.platform,
-      company?.name || "",
-    ].join(" ").toLowerCase();
-
-    return (
-      searchText.includes(search.toLowerCase()) &&
-      (platformFilter === "All" || profile.platform === platformFilter)
-    );
-  });
-
-  const selectedProfile =
-    filteredProfiles.find((profile) => profile.id === selectedId) ||
-    filteredProfiles[0] ||
-    null;
-
-  const selectedCompany = selectedProfile
-    ? prospects.find((item) => item.id === selectedProfile.companyId)
-    : null;
-
-  const platformCount = (platform) =>
-    profiles.filter((profile) => profile.platform === platform).length;
-
-  function updateSocialForm(event) {
-    const { name, value } = event.target;
-    setForm((previous) => ({ ...previous, [name]: value }));
+  async function load() {
+    setLoading(true); setError("");
+    try {
+      const [companyResult, socialResult] = await Promise.all([syncHubSpotCompanies(), callCommandCenter("socialList")]);
+      setCompanies(companyResult.companies || []); setProfiles(socialResult.profiles || []);
+      setForm((current) => ({ ...current, companyHubSpotId: current.companyHubSpotId || companyResult.companies[0]?.hubspotId || "" }));
+    } catch (err) { setError(err.message || "Social Intelligence could not load."); }
+    finally { setLoading(false); }
+  }
+  useEffect(() => { Promise.resolve().then(() => load()); }, []);
+  const visible = profiles.filter((profile) => `${profile.company_name} ${profile.username} ${profile.platform}`.toLowerCase().includes(search.toLowerCase()) && (platform === "All" || profile.platform === platform));
+  async function saveProfile(event) {
+    event.preventDefault(); setSaving(true); setError(""); setMessage("");
+    try {
+      const company = companies.find((item) => item.hubspotId === form.companyHubSpotId);
+      if (!company) throw new Error("Select a HubSpot company.");
+      await callCommandCenter("socialUpsert", { ...form, companyName: company.name, companyPbId: company.pbId });
+      setMessage("Social profile saved to Supabase."); setShowForm(false); setForm({ companyHubSpotId: company.hubspotId, platform: "Instagram", username: "", profileUrl: "" });
+      await load();
+    } catch (err) { setError(err.message || "Could not save profile."); }
+    finally { setSaving(false); }
+  }
+  async function syncInstagram(profile) {
+    setSaving(true); setError(""); setMessage("");
+    try {
+      await callCommandCenter("socialSyncInstagram", { profileId: profile.id, username: profile.username });
+      setMessage(`Instagram metrics refreshed for @${profile.username}.`); await load();
+    } catch (err) { setError(err.message || "Instagram sync failed."); }
+    finally { setSaving(false); }
+  }
+  async function deleteProfile(profile) {
+    if (!window.confirm(`Remove @${profile.username} from Social Intelligence?`)) return;
+    setSaving(true); setError("");
+    try { await callCommandCenter("socialDelete", { profileId: profile.id }); await load(); setMessage("Social profile removed."); }
+    catch (err) { setError(err.message || "Could not remove profile."); }
+    finally { setSaving(false); }
   }
 
-  function saveSocialProfile(event) {
-    event.preventDefault();
-
-    if (!form.username.trim() || !form.companyId) return;
-
-    const newProfile = {
-      id: `PB-SOC-DEMO-${String(profiles.length + 1).padStart(4, "0")}`,
-      companyId: form.companyId,
-      platform: form.platform,
-      username: form.username.trim(),
-      profileUrl: form.profileUrl.trim() || "Not provided",
-      followers: Number(form.followers) || 0,
-      following: Number(form.following) || 0,
-      totalPosts: Number(form.totalPosts) || 0,
-      lastPost: form.lastPost || "Not recorded",
-      engagement: Number(form.engagement) || 0,
-      averageViews: Number(form.averageViews) || 0,
-      lastUpdated: new Date().toLocaleDateString("en-IN"),
-    };
-
-    setProfiles((previous) => [newProfile, ...previous]);
-    setSelectedId(newProfile.id);
-    setPlatformFilter("All");
-    setSearch("");
-    setShowForm(false);
-    setForm(emptyForm);
-  }
-
-  return (
-    <div className="page-content social-page">
-      <div className="page-heading">
-        <div>
-          <div className="eyebrow">SECTION 05 / DIGITAL RESEARCH</div>
-          <h1>Social Intelligence<span>.</span></h1>
-          <p>Monitor business social profiles and organise marketing research.</p>
-        </div>
-
-        <button
-          className="button-primary"
-          onClick={() => setShowForm(true)}
-        >
-          <Plus size={16} /> Add social profile
-        </button>
-      </div>
-
-      <div className="social-summary">
-        <div className="business-summary-card">
-          <span>TOTAL PROFILES</span>
-          <strong>{profiles.length}</strong>
-        </div>
-        <div className="business-summary-card">
-          <span>INSTAGRAM</span>
-          <strong>{platformCount("Instagram")}</strong>
-        </div>
-        <div className="business-summary-card">
-          <span>FACEBOOK</span>
-          <strong>{platformCount("Facebook")}</strong>
-        </div>
-        <div className="business-summary-card">
-          <span>YOUTUBE + LINKEDIN</span>
-          <strong>{platformCount("YouTube") + platformCount("LinkedIn")}</strong>
-        </div>
-      </div>
-
-      <section className="panel businesses-table-panel">
-        <div className="business-toolbar">
-          <div className="business-search">
-            <Search size={16} />
-            <input
-              placeholder="Search company, username or platform..."
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-            />
-          </div>
-
-          <select
-            value={platformFilter}
-            onChange={(event) => setPlatformFilter(event.target.value)}
-          >
-            <option value="All">All platforms</option>
-            <option>Instagram</option>
-            <option>Facebook</option>
-            <option>YouTube</option>
-            <option>LinkedIn</option>
-          </select>
-        </div>
-
-        <div className="business-result-count">
-          Showing {filteredProfiles.length} of {profiles.length} profiles
-          <span>DEMO DATA</span>
-        </div>
-
-        <div className="table-scroll">
-          <table className="social-table">
-            <thead>
-              <tr>
-                <th>BUSINESS</th>
-                <th>PLATFORM</th>
-                <th>USERNAME</th>
-                <th>FOLLOWERS</th>
-                <th>FOLLOWING</th>
-                <th>POSTS</th>
-                <th>LAST POST</th>
-                <th>ACTION</th>
-              </tr>
-            </thead>
-
-            <tbody>
-              {filteredProfiles.map((profile) => {
-                const company = prospects.find(
-                  (item) => item.id === profile.companyId
-                );
-
-                return (
-                  <tr
-                    key={profile.id}
-                    className={selectedId === profile.id ? "selected-business-row" : ""}
-                  >
-                    <td><strong>{company?.name || "Unknown business"}</strong></td>
-                    <td><span className="platform-tag">{profile.platform}</span></td>
-                    <td>{profile.username}</td>
-                    <td>{profile.followers.toLocaleString("en-IN")}</td>
-                    <td>
-                      {profile.platform === "Instagram"
-                        ? profile.following.toLocaleString("en-IN")
-                        : "—"}
-                    </td>
-                    <td>{profile.totalPosts.toLocaleString("en-IN")}</td>
-                    <td>{profile.lastPost}</td>
-                    <td>
-                      <button
-                        className="view-business-button"
-                        onClick={() => setSelectedId(profile.id)}
-                      >
-                        View →
-                      </button>
-                    </td>
-                  </tr>
-                );
-              })}
-
-              {filteredProfiles.length === 0 && (
-                <tr>
-                  <td colSpan="8">
-                    <div className="empty-message">
-                      No social profiles match your search.
-                    </div>
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-      </section>
-
-      {selectedProfile && (
-        <section className="panel social-detail-panel">
-          <div className="panel-heading">
-            <div>
-              <span className="eyebrow">SOCIAL PROFILE / DEMO</span>
-              <h2>{selectedProfile.username}</h2>
-              <p>{selectedCompany?.name} · {selectedProfile.platform}</p>
-            </div>
-            <span className="panel-tag">DEMO RECORD</span>
-          </div>
-
-          <div className="social-metrics-grid">
-            <div>
-              <span>FOLLOWERS / SUBSCRIBERS</span>
-              <strong>{selectedProfile.followers.toLocaleString("en-IN")}</strong>
-            </div>
-            <div>
-              <span>FOLLOWING</span>
-              <strong>
-                {selectedProfile.platform === "Instagram"
-                  ? selectedProfile.following.toLocaleString("en-IN")
-                  : "Not applicable"}
-              </strong>
-            </div>
-            <div>
-              <span>PUBLISHED CONTENT</span>
-              <strong>{selectedProfile.totalPosts.toLocaleString("en-IN")}</strong>
-            </div>
-            <div>
-              <span>ENGAGEMENT RATE</span>
-              <strong>{selectedProfile.engagement}%</strong>
-            </div>
-            <div>
-              <span>AVERAGE VIEWS</span>
-              <strong>{selectedProfile.averageViews.toLocaleString("en-IN")}</strong>
-            </div>
-            <div>
-              <span>LAST POST DATE</span>
-              <strong>{selectedProfile.lastPost}</strong>
-            </div>
-          </div>
-
-          <div className="social-detail-footer">
-            <div>
-              <span>PROFILE URL</span>
-              <strong>{selectedProfile.profileUrl}</strong>
-            </div>
-            <div>
-              <span>LAST DATA UPDATE</span>
-              <strong>{selectedProfile.lastUpdated}</strong>
-            </div>
-          </div>
-
-          <p className="small-disclaimer">
-            These are illustrative values. No social platform API is currently connected.
-          </p>
-        </section>
-      )}
-
-      {showForm && (
-        <div className="business-modal-backdrop">
-          <div className="business-modal">
-            <div className="panel-heading">
-              <div>
-                <span className="eyebrow">NEW RECORD / DEMO</span>
-                <h2>Add social profile</h2>
-              </div>
-              <button
-                type="button"
-                className="modal-close"
-                onClick={() => setShowForm(false)}
-              >
-                ×
-              </button>
-            </div>
-
-            <form onSubmit={saveSocialProfile}>
-              <div className="business-form-grid">
-                <label>
-                  Associated business *
-                  <select
-                    name="companyId"
-                    value={form.companyId}
-                    onChange={updateSocialForm}
-                    required
-                  >
-                    {prospects.map((company) => (
-                      <option key={company.id} value={company.id}>
-                        {company.name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
-                <label>
-                  Platform
-                  <select
-                    name="platform"
-                    value={form.platform}
-                    onChange={updateSocialForm}
-                  >
-                    <option>Instagram</option>
-                    <option>Facebook</option>
-                    <option>YouTube</option>
-                    <option>LinkedIn</option>
-                  </select>
-                </label>
-
-                <label>
-                  Username / Handle *
-                  <input
-                    name="username"
-                    value={form.username}
-                    onChange={updateSocialForm}
-                    placeholder="@businessname"
-                    required
-                  />
-                </label>
-
-                <label>
-                  Profile URL
-                  <input
-                    name="profileUrl"
-                    value={form.profileUrl}
-                    onChange={updateSocialForm}
-                    placeholder="https://..."
-                  />
-                </label>
-
-                <label>
-                  Followers / Subscribers
-                  <input
-                    type="number"
-                    min="0"
-                    name="followers"
-                    value={form.followers}
-                    onChange={updateSocialForm}
-                  />
-                </label>
-
-                <label>
-                  Following
-                  <input
-                    type="number"
-                    min="0"
-                    name="following"
-                    value={form.following}
-                    onChange={updateSocialForm}
-                  />
-                </label>
-
-                <label>
-                  Total posts / videos
-                  <input
-                    type="number"
-                    min="0"
-                    name="totalPosts"
-                    value={form.totalPosts}
-                    onChange={updateSocialForm}
-                  />
-                </label>
-
-                <label>
-                  Last post date
-                  <input
-                    name="lastPost"
-                    value={form.lastPost}
-                    onChange={updateSocialForm}
-                    placeholder="20 Nov 2026"
-                  />
-                </label>
-
-                <label>
-                  Engagement rate (%)
-                  <input
-                    type="number"
-                    min="0"
-                    step="0.01"
-                    name="engagement"
-                    value={form.engagement}
-                    onChange={updateSocialForm}
-                  />
-                </label>
-
-                <label>
-                  Average views
-                  <input
-                    type="number"
-                    min="0"
-                    name="averageViews"
-                    value={form.averageViews}
-                    onChange={updateSocialForm}
-                  />
-                </label>
-              </div>
-
-              <div className="business-form-actions">
-                <button
-                  type="button"
-                  className="button-secondary"
-                  onClick={() => setShowForm(false)}
-                >
-                  Cancel
-                </button>
-                <button type="submit" className="button-primary">
-                  <Plus size={15} /> Save demo profile
-                </button>
-              </div>
-            </form>
-
-            <p className="small-disclaimer">
-              Manually entered demonstration data only. Automatic social data retrieval is not connected.
-            </p>
-          </div>
-        </div>
-      )}
-    </div>
-  );
+  return <div className="page-content social-page"><div className="page-heading"><div><div className="eyebrow">SECTION 05 / DIGITAL RESEARCH</div><h1>Social Intelligence<span>.</span></h1><p>Persistent social profiles, public metrics and client performance snapshots.</p></div><div className="heading-actions"><button className="button-secondary" onClick={() => load()} disabled={loading || saving}>Refresh</button><button className="button-primary" onClick={() => setShowForm(true)}> <Plus size={15}/> Add profile</button></div></div>
+    <div className="social-summary"><div className="business-summary-card"><span>TOTAL PROFILES</span><strong>{profiles.length}</strong></div><div className="business-summary-card"><span>INSTAGRAM</span><strong>{profiles.filter((item) => item.platform === "Instagram").length}</strong></div><div className="business-summary-card"><span>META-SYNCED</span><strong>{profiles.filter((item) => item.source === "meta_business_discovery").length}</strong></div><div className="business-summary-card"><span>LAST REFRESHED</span><strong>{profiles.filter((item) => item.last_synced_at).length}</strong></div></div>
+    {error && <div className="integration-alert" role="alert">{error}</div>}{message && <div className="integration-success" role="status">{message}</div>}
+    <section className="panel"><div className="cc-toolbar"><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search company or username…"/><select value={platform} onChange={(event) => setPlatform(event.target.value)}><option>All</option><option>Instagram</option><option>Facebook</option><option>YouTube</option><option>LinkedIn</option></select></div><div className="business-result-count">Showing {visible.length} of {profiles.length} saved social profiles <span>SUPABASE RECORDS</span></div><div className="table-scroll"><table className="cc-table"><thead><tr><th>BUSINESS</th><th>PLATFORM / USERNAME</th><th>FOLLOWERS</th><th>FOLLOWING</th><th>POSTS</th><th>ENGAGEMENT</th><th>SYNC STATUS</th><th>ACTION</th></tr></thead><tbody>{visible.map((profile) => <tr key={profile.id}><td><strong>{profile.company_name}</strong><small>{profile.company_pb_id || profile.company_hubspot_id}</small></td><td>{profile.platform}<small>@{profile.username}</small></td><td>{profile.followers_count == null ? "Not available" : Number(profile.followers_count).toLocaleString("en-IN")}</td><td>{profile.following_count == null ? "—" : Number(profile.following_count).toLocaleString("en-IN")}</td><td>{profile.media_count == null ? "—" : Number(profile.media_count).toLocaleString("en-IN")}</td><td>{profile.average_engagement_rate == null ? "—" : `${Number(profile.average_engagement_rate).toFixed(2)}%`}</td><td><span className="status">{profile.sync_status || "Manual"}</span>{profile.sync_error && <small title={profile.sync_error}>Sync error</small>}</td><td><div className="cc-actions">{profile.platform === "Instagram" && <button className="view-business-button" disabled={saving} onClick={() => syncInstagram(profile)}>Sync</button>}<button className="view-business-button" disabled={saving} onClick={() => deleteProfile(profile)}>Remove</button></div></td></tr>)}{!loading && visible.length === 0 && <tr><td colSpan="8"><div className="empty-message">No social profiles saved yet. Add one to begin tracking.</div></td></tr>}</tbody></table></div>{loading && <p className="empty-message">Loading saved profiles…</p>}</section>
+    <p className="small-disclaimer">Instagram Business Discovery can retrieve eligible public professional-account data when Meta access is configured. Engagement is an estimate from the available recent-post likes and comments divided by follower count; if Meta does not return post metrics, it remains blank. Private analytics for other businesses are not available. Deeper client-account insights require that client to authorize your app.</p>
+    {showForm && <div className="business-modal-backdrop"><div className="business-modal"><div className="panel-heading"><div><span className="eyebrow">NEW SOCIAL PROFILE</span><h2>Add account</h2></div><button className="modal-close" onClick={() => setShowForm(false)}>×</button></div><form onSubmit={saveProfile}><div className="business-form-grid"><label className="full-width-field">HubSpot company<select value={form.companyHubSpotId} onChange={(event) => setForm({ ...form, companyHubSpotId: event.target.value })} required><option value="">Select company</option>{companies.map((company) => <option key={company.hubspotId} value={company.hubspotId}>{company.name}</option>)}</select></label><label>Platform<select value={form.platform} onChange={(event) => setForm({ ...form, platform: event.target.value })}><option>Instagram</option><option>Facebook</option><option>YouTube</option><option>LinkedIn</option></select></label><label>Username *<input value={form.username} onChange={(event) => setForm({ ...form, username: event.target.value.replace(/^@/, "") })} placeholder="brandhandle" required/></label><label className="full-width-field">Profile URL<input value={form.profileUrl} onChange={(event) => setForm({ ...form, profileUrl: event.target.value })} placeholder="https://www.instagram.com/brandhandle/"/></label></div><div className="business-form-actions"><button type="button" className="button-secondary" onClick={() => setShowForm(false)}>Cancel</button><button type="submit" className="button-primary" disabled={saving}>{saving ? "Saving…" : "Save profile"}</button></div></form></div></div>}
+  </div>;
 }
-
 
 const industryCatalog = [
   {
@@ -1926,239 +1080,26 @@ const industryCatalog = [
 ];
 
 function IndustryIntelligence() {
+  const [companies, setCompanies] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
   const [selectedIndustry, setSelectedIndustry] = useState("Healthcare");
   const [selectedSubIndustry, setSelectedSubIndustry] = useState(null);
   const [search, setSearch] = useState("");
-
-  const selectedCategory = industryCatalog.find(
-    (industry) => industry.name === selectedIndustry
-  );
-
-  const matchingIndustries = industryCatalog.filter((industry) => {
-    const matchesIndustry = industry.name
-      .toLowerCase()
-      .includes(search.toLowerCase());
-
-    const matchesSubIndustry = industry.subIndustries.some((sub) =>
-      sub.toLowerCase().includes(search.toLowerCase())
-    );
-
-    return matchesIndustry || matchesSubIndustry;
-  });
-
-  const matchingBusinesses = prospects.filter((business) => {
-    return (
-      business.industry === selectedIndustry &&
-      (!selectedSubIndustry ||
-        business.subIndustry === selectedSubIndustry)
-    );
-  });
-
-  function chooseIndustry(name) {
-    setSelectedIndustry(name);
-    setSelectedSubIndustry(null);
-  }
-
-  return (
-    <div className="page-content industry-page">
-      <div className="page-heading">
-        <div>
-          <div className="eyebrow">SECTION 06 / MARKET CLASSIFICATION</div>
-          <h1>Industry Intelligence<span>.</span></h1>
-          <p>Explore Pinbirds' target markets and their business categories.</p>
-        </div>
-        <span className="panel-tag">36 SUB-INDUSTRIES</span>
-      </div>
-
-      <div className="industry-overview">
-        <div className="industry-overview-card">
-          <span>PRIMARY INDUSTRIES</span>
-          <strong>06</strong>
-          <small>Target market categories</small>
-        </div>
-        <div className="industry-overview-card">
-          <span>SUB-INDUSTRIES</span>
-          <strong>36</strong>
-          <small>Six categories per industry</small>
-        </div>
-        <div className="industry-overview-card">
-          <span>DEMO BUSINESSES</span>
-          <strong>{prospects.length}</strong>
-          <small>Illustrative records only</small>
-        </div>
-      </div>
-
-      <section className="panel industry-directory">
-        <div className="panel-heading">
-          <div>
-            <span className="eyebrow">MARKET DIRECTORY</span>
-            <h2>Choose an industry</h2>
-          </div>
-        </div>
-
-        <div className="industry-search">
-          <Search size={16} />
-          <input
-            value={search}
-            onChange={(event) => setSearch(event.target.value)}
-            placeholder="Search industries or sub-industries..."
-          />
-        </div>
-
-        <div className="industry-card-grid">
-          {matchingIndustries.map((industry) => {
-            const businessCount = prospects.filter(
-              (business) => business.industry === industry.name
-            ).length;
-
-            return (
-              <button
-                key={industry.name}
-                className={`industry-select-card ${
-                  selectedIndustry === industry.name ? "industry-selected" : ""
-                }`}
-                onClick={() => chooseIndustry(industry.name)}
-              >
-                <div className="industry-card-top">
-                  <span className="industry-card-number">
-                    {String(industryCatalog.indexOf(industry) + 1).padStart(2, "0")}
-                  </span>
-                  <Network size={19} />
-                </div>
-
-                <strong>{industry.name}</strong>
-                <p>{industry.description}</p>
-
-                <div className="industry-card-bottom">
-                  <span>06 sub-industries</span>
-                  <span>{businessCount} demo businesses</span>
-                </div>
-              </button>
-            );
-          })}
-
-          {matchingIndustries.length === 0 && (
-            <div className="empty-message">
-              No matching industry or sub-industry found.
-            </div>
-          )}
-        </div>
-      </section>
-
-      {selectedCategory && (
-        <section className="industry-detail-layout">
-          <div className="panel subindustry-panel">
-            <div className="panel-heading">
-              <div>
-                <span className="eyebrow">SELECTED MARKET</span>
-                <h2>{selectedCategory.name}</h2>
-              </div>
-              <span className="queue-count">06</span>
-            </div>
-
-            <p className="industry-description">
-              {selectedCategory.description}
-            </p>
-
-            <div className="subindustry-list">
-              {selectedCategory.subIndustries
-                .filter((subIndustry) =>
-                  selectedCategory.name
-                    .toLowerCase()
-                    .includes(search.toLowerCase()) ||
-                  subIndustry.toLowerCase().includes(search.toLowerCase())
-                )
-                .map((subIndustry, index) => {
-                  const count = prospects.filter(
-                    (business) =>
-                      business.industry === selectedIndustry &&
-                      business.subIndustry === subIndustry
-                  ).length;
-
-                  return (
-                    <button
-                      key={subIndustry}
-                      className={`subindustry-item ${
-                        selectedSubIndustry === subIndustry
-                          ? "subindustry-selected"
-                          : ""
-                      }`}
-                      onClick={() =>
-                        setSelectedSubIndustry(
-                          selectedSubIndustry === subIndustry
-                            ? null
-                            : subIndustry
-                        )
-                      }
-                    >
-                      <span className="subindustry-index">
-                        {String(index + 1).padStart(2, "0")}
-                      </span>
-                      <span className="subindustry-name">{subIndustry}</span>
-                      <span className="subindustry-count">{count} prospects</span>
-                      <ArrowRight size={15} />
-                    </button>
-                  );
-                })}
-            </div>
-          </div>
-
-          <div className="panel industry-business-panel">
-            <div className="panel-heading">
-              <div>
-                <span className="eyebrow">BUSINESS DIRECTORY</span>
-                <h2>
-                  {selectedSubIndustry
-                    ? selectedSubIndustry
-                    : "Industry prospects"}
-                </h2>
-              </div>
-              <span className="queue-count">
-                {matchingBusinesses.length}
-              </span>
-            </div>
-
-            {matchingBusinesses.length > 0 ? (
-              matchingBusinesses.map((business) => (
-                <div className="industry-business-item" key={business.id}>
-                  <div>
-                    <strong>{business.name}</strong>
-                    <span>{business.city}</span>
-                    <small>{business.contact.name}</small>
-                  </div>
-                  <span className={`priority ${business.priority.toLowerCase()}`}>
-                    {business.priority}
-                  </span>
-                </div>
-              ))
-            ) : (
-              <div className="industry-empty">
-                <Network size={25} />
-                <strong>No matching demo prospects</strong>
-                <p>
-                  This category is ready for prospect research. Actual
-                  business records will appear here after database integration.
-                </p>
-                <button
-                  className="button-secondary"
-                  onClick={() => setSelectedSubIndustry(null)}
-                >
-                  View all industry prospects
-                </button>
-              </div>
-            )}
-          </div>
-        </section>
-      )}
-
-      <p className="small-disclaimer">
-        This directory follows the Pinbirds target-industry structure.
-        Business counts are based on fictional demonstration records.
-      </p>
-    </div>
-  );
+  async function load() { setLoading(true); setError(""); try { const result = await syncHubSpotCompanies({ force: true }); setCompanies(result.companies || []); } catch (err) { setError(err.message || "Unable to load HubSpot companies."); } finally { setLoading(false); } }
+  useEffect(() => { Promise.resolve().then(() => load()); }, []);
+  const normalize = (value) => String(value || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+  const selectedCategory = industryCatalog.find((item) => item.name === selectedIndustry);
+  const matchesIndustry = (company, industry) => { const a = normalize(company.industry); const b = normalize(industry.name); return a.includes(b) || b.includes(a) || (b === "healthcare" && a.includes("health")); };
+  const matchingIndustries = industryCatalog.filter((item) => `${item.name} ${item.subIndustries.join(" ")}`.toLowerCase().includes(search.toLowerCase()));
+  const industryCompanies = companies.filter((company) => selectedCategory && matchesIndustry(company, selectedCategory));
+  const matchingBusinesses = industryCompanies.filter((company) => !selectedSubIndustry || normalize(company.subIndustry).includes(normalize(selectedSubIndustry)) || normalize(selectedSubIndustry).includes(normalize(company.subIndustry)));
+  return <div className="page-content industry-page"><div className="page-heading"><div><div className="eyebrow">SECTION 06 / MARKET CLASSIFICATION</div><h1>Industry Intelligence<span>.</span></h1><p>Explore live HubSpot businesses by industry and sub-industry.</p></div><button className="button-secondary" onClick={load} disabled={loading}>Refresh companies</button></div>
+    {error && <div className="integration-alert" role="alert">{error}</div>}<div className="industry-overview"><div className="industry-overview-card"><span>INDUSTRY CATEGORIES</span><strong>{industryCatalog.length}</strong><small>Pinbirds target markets</small></div><div className="industry-overview-card"><span>SUB-INDUSTRIES</span><strong>{industryCatalog.reduce((sum, item) => sum + item.subIndustries.length, 0)}</strong><small>Classification directory</small></div><div className="industry-overview-card"><span>LIVE HUBSPOT COMPANIES</span><strong>{loading ? "—" : companies.length}</strong><small>Actual CRM records</small></div></div>
+    <section className="panel industry-directory"><div className="panel-heading"><div><span className="eyebrow">MARKET DIRECTORY</span><h2>Choose an industry</h2></div></div><div className="industry-search"><Search size={16}/><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search industries or sub-industries…"/></div><div className="industry-card-grid">{matchingIndustries.map((industry) => <button key={industry.name} className={`industry-select-card ${selectedIndustry === industry.name ? "industry-selected" : ""}`} onClick={() => { setSelectedIndustry(industry.name); setSelectedSubIndustry(null); }}><div className="industry-card-top"><span className="industry-card-number">{String(industryCatalog.indexOf(industry) + 1).padStart(2, "0")}</span><Network size={19}/></div><strong>{industry.name}</strong><p>{industry.description}</p><div className="industry-card-bottom"><span>{industry.subIndustries.length} sub-industries</span><span>{companies.filter((company) => matchesIndustry(company, industry)).length} live companies</span></div></button>)}</div></section>
+    {selectedCategory && <section className="industry-detail-layout"><div className="panel subindustry-panel"><div className="panel-heading"><div><span className="eyebrow">SELECTED MARKET</span><h2>{selectedCategory.name}</h2></div><span className="queue-count">{selectedCategory.subIndustries.length}</span></div><p className="industry-description">{selectedCategory.description}</p><div className="subindustry-list">{selectedCategory.subIndustries.map((sub, index) => { const count = industryCompanies.filter((company) => normalize(company.subIndustry).includes(normalize(sub)) || normalize(sub).includes(normalize(company.subIndustry))).length; return <button key={sub} className={`subindustry-item ${selectedSubIndustry === sub ? "subindustry-selected" : ""}`} onClick={() => setSelectedSubIndustry(selectedSubIndustry === sub ? null : sub)}><span className="subindustry-index">{String(index + 1).padStart(2, "0")}</span><span className="subindustry-name">{sub}</span><span className="subindustry-count">{count} companies</span><ArrowRight size={15}/></button>; })}</div></div><div className="panel industry-business-panel"><div className="panel-heading"><div><span className="eyebrow">LIVE HUBSPOT DIRECTORY</span><h2>{selectedSubIndustry || selectedCategory.name}</h2></div><span className="queue-count">{matchingBusinesses.length}</span></div>{matchingBusinesses.length ? matchingBusinesses.map((company) => <div className="industry-business-item" key={company.hubspotId}><div><strong>{company.name}</strong><span>{company.city}</span><small>{company.subIndustry}</small></div><span className="panel-tag">{company.pbId}</span></div>) : <div className="empty-message">{loading ? "Loading companies…" : "No live HubSpot companies match this category yet."}</div>}</div></section>}
+  </div>;
 }
-
 
 const serviceCatalog = [
   {
@@ -2353,444 +1294,207 @@ const serviceCatalog = [
 ];
 
 function Services() {
-  const [selectedCategory, setSelectedCategory] = useState(
-    serviceCatalog[0].name
-  );
-  const [search, setSearch] = useState("");
+  const [companies, setCompanies] = useState([]);
+  const [companyId, setCompanyId] = useState("");
   const [selectedServices, setSelectedServices] = useState([]);
-  const [activeTab, setActiveTab] = useState("All");
-
-  const category = serviceCatalog.find(
-    (item) => item.name === selectedCategory
-  );
-
-  const allServices = serviceCatalog.flatMap((item) =>
-    item.groups.flatMap((group) =>
-      group.items.map((service) => ({
-        service,
-        category: item.name,
-        group: group.name,
-      }))
-    )
-  );
-
-  const filteredCategories = serviceCatalog.filter((item) => {
-    const matchesCategory = item.name
-      .toLowerCase()
-      .includes(search.toLowerCase());
-
-    const matchesService = item.groups.some((group) =>
-      group.items.some((service) =>
-        service.toLowerCase().includes(search.toLowerCase())
-      )
-    );
-
-    return matchesCategory || matchesService;
-  });
-
-  const filteredGroups = category?.groups.map((group) => ({
-    ...group,
-    items: group.items.filter((service) => {
-      const matchesSearch =
-        !search ||
-        category.name.toLowerCase().includes(search.toLowerCase()) ||
-        service.toLowerCase().includes(search.toLowerCase());
-
-      const isSelected = selectedServices.includes(service);
-
-      const matchesTab =
-        activeTab === "All" ||
-        (activeTab === "Selected" && isSelected) ||
-        (activeTab === "Unselected" && !isSelected);
-
-      return matchesSearch && matchesTab;
-    }),
-  })).filter((group) => group.items.length > 0);
-
-  function toggleService(service) {
-    setSelectedServices((previous) =>
-      previous.includes(service)
-        ? previous.filter((item) => item !== service)
-        : [...previous, service]
-    );
-  }
-
-  const categoryTotal = (item) =>
-    item.groups.reduce((total, group) => total + group.items.length, 0);
-
-  return (
-    <div className="page-content services-page">
-      <div className="page-heading">
-        <div>
-          <div className="eyebrow">SECTION 07 / SERVICE CATALOGUE</div>
-          <h1>Services<span>.</span></h1>
-          <p>Explore Pinbirds' service offerings and prepare client requirements.</p>
-        </div>
-
-        <span className="panel-tag">07 CATEGORIES</span>
-      </div>
-
-      <div className="services-overview">
-        <div className="business-summary-card">
-          <span>SERVICE CATEGORIES</span>
-          <strong>07</strong>
-        </div>
-        <div className="business-summary-card">
-          <span>TOTAL DELIVERABLES</span>
-          <strong>{allServices.length}</strong>
-        </div>
-        <div className="business-summary-card">
-          <span>SELECTED SERVICES</span>
-          <strong>{selectedServices.length}</strong>
-        </div>
-      </div>
-
-      <div className="services-search">
-        <Search size={17} />
-        <input
-          value={search}
-          onChange={(event) => setSearch(event.target.value)}
-          placeholder="Search service categories or individual services..."
-        />
-      </div>
-
-      <div className="services-layout">
-        <section className="panel service-categories-panel">
-          <div className="panel-heading">
-            <div>
-              <span className="eyebrow">SERVICE DIRECTORY</span>
-              <h2>Categories</h2>
-            </div>
-          </div>
-
-          <div className="service-category-list">
-            {filteredCategories.map((item) => (
-              <button
-                key={item.name}
-                className={`service-category-button ${
-                  selectedCategory === item.name ? "service-category-active" : ""
-                }`}
-                onClick={() => {
-                  setSelectedCategory(item.name);
-                  setSearch("");
-                  setActiveTab("All");
-                }}
-              >
-                <span className="service-category-code">{item.code}</span>
-                <span className="service-category-name">
-                  <strong>{item.name}</strong>
-                  <small>{categoryTotal(item)} deliverables</small>
-                </span>
-                <ArrowRight size={15} />
-              </button>
-            ))}
-
-            {filteredCategories.length === 0 && (
-              <div className="empty-message">
-                No matching service categories.
-              </div>
-            )}
-          </div>
-        </section>
-
-        <section className="panel service-details-panel">
-          {category && (
-            <>
-              <div className="service-detail-header">
-                <div>
-                  <span className="eyebrow">
-                    CATEGORY {category.code} / PINBIRDS DIGITAL
-                  </span>
-                  <h2>{category.name}</h2>
-                  <p>{category.description}</p>
-                </div>
-                <span className="panel-tag">
-                  {categoryTotal(category)} ITEMS
-                </span>
-              </div>
-
-              <div className="service-tabs">
-                {["All", "Selected", "Unselected"].map((tab) => (
-                  <button
-                    key={tab}
-                    className={activeTab === tab ? "service-tab-active" : ""}
-                    onClick={() => setActiveTab(tab)}
-                  >
-                    {tab}
-                    {tab === "Selected" && (
-                      <span>
-                        {
-                          category.groups
-                            .flatMap((group) => group.items)
-                            .filter((item) => selectedServices.includes(item))
-                            .length
-                        }
-                      </span>
-                    )}
-                  </button>
-                ))}
-              </div>
-
-              <div className="service-groups">
-                {filteredGroups.length > 0 ? (
-                  filteredGroups.map((group) => (
-                    <div className="service-group" key={group.name}>
-                      <div className="service-group-heading">
-                        <span>{group.name}</span>
-                        <span>{group.items.length} SERVICES</span>
-                      </div>
-
-                      <div className="service-item-grid">
-                        {group.items.map((service) => {
-                          const isSelected = selectedServices.includes(service);
-
-                          return (
-                            <button
-                              key={service}
-                              className={`service-item-button ${
-                                isSelected ? "service-item-selected" : ""
-                              }`}
-                              onClick={() => toggleService(service)}
-                            >
-                              <span className={`service-check ${isSelected ? "checked" : ""}`}>
-                                {isSelected ? "✓" : "+"}
-                              </span>
-                              <span>{service}</span>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  ))
-                ) : (
-                  <div className="empty-message">
-                    No services match this filter.
-                  </div>
-                )}
-              </div>
-
-              <div className="service-selection-footer">
-                <div>
-                  <strong>{selectedServices.length} services selected</strong>
-                  <small>Selections are temporary demonstration data.</small>
-                </div>
-                <button
-                  className="button-secondary"
-                  onClick={() => setSelectedServices([])}
-                  disabled={selectedServices.length === 0}
-                >
-                  Clear selection
-                </button>
-              </div>
-            </>
-          )}
-        </section>
-      </div>
-
-      <section className="panel service-shortlist-panel">
-        <div className="panel-heading">
-          <div>
-            <span className="eyebrow">CLIENT REQUIREMENTS / DEMO</span>
-            <h2>Selected service shortlist</h2>
-          </div>
-          <span className="queue-count">{selectedServices.length}</span>
-        </div>
-
-        {selectedServices.length > 0 ? (
-          <div className="service-shortlist-tags">
-            {selectedServices.map((service) => {
-              const serviceInfo = allServices.find(
-                (item) => item.service === service
-              );
-
-              return (
-                <button
-                  key={service}
-                  onClick={() => toggleService(service)}
-                  title="Remove service"
-                >
-                  <span>{service}</span>
-                  <small>{serviceInfo?.category}</small>
-                  <span>×</span>
-                </button>
-              );
-            })}
-          </div>
-        ) : (
-          <p className="empty-message">
-            Select individual services from the catalogue to create a shortlist.
-          </p>
-        )}
-      </section>
-
-      <p className="small-disclaimer">
-        This catalogue follows the Pinbirds service structure. Selected services
-        are temporary until we connect the database.
-      </p>
-    </div>
-  );
+  const [selectedCategory, setSelectedCategory] = useState(serviceCatalog[0].name);
+  const [search, setSearch] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [message, setMessage] = useState("");
+  async function load() { setLoading(true); setError(""); try { const result = await syncHubSpotCompanies({ force: true }); const list = result.companies || []; const chosen = list.find((item) => item.hubspotId === companyId) || list[0] || null; setCompanies(list); setCompanyId(chosen?.hubspotId || ""); setSelectedServices(chosen?.services || []); } catch (err) { setError(err.message || "Could not load companies."); } finally { setLoading(false); } }
+  // The load routine is intentionally executed once when this screen mounts.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(() => { Promise.resolve().then(() => load()); }, []);
+  const company = companies.find((item) => item.hubspotId === companyId) || null;
+  const currentCategory = serviceCatalog.find((item) => item.name === selectedCategory) || serviceCatalog[0];
+  const filteredCategories = serviceCatalog.filter((category) => `${category.name} ${category.groups.flatMap((group) => group.items).join(" ")}`.toLowerCase().includes(search.toLowerCase()));
+  function toggleService(service) { setSelectedServices((previous) => previous.includes(service) ? previous.filter((item) => item !== service) : [...previous, service]); }
+  async function saveServices() { if (!company) return; setSaving(true); setError(""); setMessage(""); try { await callCommandCenter("updateCompanyServices", { hubspotId: company.hubspotId, services: selectedServices }); setMessage(`Saved ${selectedServices.length} services to ${company.name} in HubSpot.`); await load(); } catch (err) { setError(err.message || "Could not save services to HubSpot."); } finally { setSaving(false); } }
+  const matchingItems = currentCategory.groups.map((group) => ({ ...group, items: group.items.filter((item) => `${currentCategory.name} ${item}`.toLowerCase().includes(search.toLowerCase())) })).filter((group) => group.items.length);
+  return <div className="page-content services-page"><div className="page-heading"><div><div className="eyebrow">SECTION 07 / SERVICE CATALOGUE</div><h1>Services<span>.</span></h1><p>Choose services for a real company and save them to its HubSpot record.</p></div><button className="button-secondary" onClick={load} disabled={loading}>Refresh companies</button></div>
+    {error && <div className="integration-alert" role="alert">{error}</div>}{message && <div className="integration-success" role="status">{message}</div>}
+    <div className="cc-toolbar cc-service-toolbar"><label>HubSpot company<select value={companyId} onChange={(event) => { const nextId = event.target.value; setCompanyId(nextId); const nextCompany = companies.find((item) => item.hubspotId === nextId); setSelectedServices(nextCompany?.services || []); }}><option value="">Select company</option>{companies.map((item) => <option key={item.hubspotId} value={item.hubspotId}>{item.name}</option>)}</select></label><div><span className="eyebrow">SELECTED SERVICES</span><strong>{selectedServices.length}</strong></div><button className="button-primary" onClick={saveServices} disabled={!company || saving}>{saving ? "Saving…" : "Save to HubSpot"}</button></div>
+    <div className="services-search"><Search size={17}/><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search service categories or deliverables…"/></div>
+    <div className="services-layout"><section className="panel service-categories-panel"><div className="panel-heading"><div><span className="eyebrow">SERVICE DIRECTORY</span><h2>Categories</h2></div></div><div className="service-category-list">{filteredCategories.map((item) => <button key={item.name} className={`service-category-button ${selectedCategory === item.name ? "service-category-active" : ""}`} onClick={() => setSelectedCategory(item.name)}><span className="service-category-code">{item.code}</span><span className="service-category-name"><strong>{item.name}</strong><small>{item.groups.reduce((sum, group) => sum + group.items.length, 0)} deliverables</small></span><ArrowRight size={15}/></button>)}</div></section>
+      <section className="panel service-details-panel"><div className="service-detail-header"><div><span className="eyebrow">PINBIRDS DIGITAL / {currentCategory.code}</span><h2>{currentCategory.name}</h2><p>{currentCategory.description}</p></div><span className="panel-tag">{currentCategory.groups.reduce((sum, group) => sum + group.items.length, 0)} ITEMS</span></div>{matchingItems.map((group) => <div className="service-group" key={group.name}><div className="service-group-heading"><span>{group.name}</span><span>{group.items.length} SERVICES</span></div><div className="service-item-grid">{group.items.map((item) => <button key={item} className={`service-item-button ${selectedServices.includes(item) ? "service-item-selected" : ""}`} onClick={() => toggleService(item)}><span className={`service-check ${selectedServices.includes(item) ? "checked" : ""}`}>{selectedServices.includes(item) ? "✓" : "+"}</span><span>{item}</span></button>)}</div></div>)}<p className="small-disclaimer">Service selections are saved in the HubSpot company property <code>services_interested</code>. This is a service catalogue; it does not create invoices or projects.</p></section></div>
+  </div>;
 }
 
-
-const dealStages = [
-  "Qualified Opportunity",
-  "Discovery Meeting Scheduled",
-  "Discovery Completed",
-  "Proposal Preparation",
-  "Proposal Sent",
-  "Negotiation",
-  "Agreement / Payment Pending",
-  "Closed Won",
-  "Closed Lost",
-];
-
-const initialDeals = [
-  {
-    id: "PB-DL-DEMO-0001",
-    name: "ABC Skin Clinic — Social Media Management",
-    companyId: prospects[0].id,
-    service: "Social Media Marketing",
-    amount: 20000,
-    stage: "Proposal Sent",
-    owner: "Prasad",
-    closeDate: "2026-11-30",
-    probability: 60,
-    notes: "Interested in Instagram management and professional reels.",
-  },
-  {
-    id: "PB-DL-DEMO-0002",
-    name: "Bright Dental — Video Production",
-    companyId: prospects[1].id,
-    service: "Creative & Content",
-    amount: 35000,
-    stage: "Discovery Meeting Scheduled",
-    owner: "Shivam",
-    closeDate: "2026-12-05",
-    probability: 20,
-    notes: "Discussing promotional videos and short-form content.",
-  },
-  {
-    id: "PB-DL-DEMO-0003",
-    name: "Urban Skin — AI Campaign Creatives",
-    companyId: prospects[2].id,
-    service: "AI Creative",
-    amount: 15000,
-    stage: "Negotiation",
-    owner: "Vedant",
-    closeDate: "2026-11-28",
-    probability: 80,
-    notes: "Discussing AI-assisted campaign visuals.",
-  },
-];
-
 function DealsPipeline() {
-  const [deals, setDeals] = useState(initialDeals);
-  const [search, setSearch] = useState("");
-  const [ownerFilter, setOwnerFilter] = useState("All");
+  const [deals, setDeals] = useState([]);
+  const [pipelines, setPipelines] = useState([]);
+  const [companies, setCompanies] = useState([]);
+  const [contacts, setContacts] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState('');
+  const [search, setSearch] = useState('');
+  const [ownerFilter, setOwnerFilter] = useState('All');
+  const [selectedPipelineId, setSelectedPipelineId] = useState('');
   const [showForm, setShowForm] = useState(false);
-  const [selectedDealId, setSelectedDealId] = useState(initialDeals[0].id);
+  const [selectedDealId, setSelectedDealId] = useState('');
   const [draggedDealId, setDraggedDealId] = useState(null);
-  const [message, setMessage] = useState("");
+  const [message, setMessage] = useState('');
+  const [saving, setSaving] = useState(false);
 
-  const emptyForm = {
-    name: "",
-    companyId: prospects[0]?.id || "",
-    service: "Social Media Marketing",
-    amount: "",
-    stage: "Qualified Opportunity",
-    owner: "Prasad",
-    closeDate: "",
-    notes: "",
-  };
-
-  const [form, setForm] = useState(emptyForm);
-
-  const probabilities = {
-    "Qualified Opportunity": 10,
-    "Discovery Meeting Scheduled": 20,
-    "Discovery Completed": 30,
-    "Proposal Preparation": 40,
-    "Proposal Sent": 60,
-    "Negotiation": 80,
-    "Agreement / Payment Pending": 90,
-    "Closed Won": 100,
-    "Closed Lost": 0,
-  };
-
-  const filteredDeals = deals.filter((deal) => {
-    const company = prospects.find((item) => item.id === deal.companyId);
-    const searchable = `${deal.name} ${company?.name || ""} ${deal.service}`
-      .toLowerCase();
-
-    return (
-      searchable.includes(search.toLowerCase()) &&
-      (ownerFilter === "All" || deal.owner === ownerFilter)
-    );
+  const [form, setForm] = useState({
+    name: '',
+    companyId: '',
+    contactId: '',
+    amount: '',
+    pipelineId: '',
+    stageId: '',
+    closeDate: '',
+    notes: '',
   });
 
-  const selectedDeal = deals.find((deal) => deal.id === selectedDealId);
-
-  const formatCurrency = (amount) =>
-    new Intl.NumberFormat("en-IN", {
-      style: "currency",
-      currency: "INR",
-      maximumFractionDigits: 0,
-    }).format(amount || 0);
-
-  const openDeals = deals.filter(
-    (deal) => !["Closed Won", "Closed Lost"].includes(deal.stage)
+  const activePipeline = pipelines.find((pipeline) => String(pipeline.id) === String(selectedPipelineId)) || pipelines[0] || null;
+  const activeStages = [...(activePipeline?.stages || [])].sort(
+    (a, b) => Number(a.displayOrder || 0) - Number(b.displayOrder || 0),
   );
 
-  const wonDeals = deals.filter((deal) => deal.stage === "Closed Won");
+  async function loadDeals({ refresh = false } = {}) {
+    if (refresh) setRefreshing(true);
+    else setLoading(true);
+    setError('');
+    setMessage('');
+    try {
+      const result = await syncHubSpotDeals({ force: refresh });
+      setDeals(result.deals);
+      setPipelines(result.pipelines);
+      setContacts(result.contacts || []);
+      const companyResult = await syncHubSpotCompanies();
+      setCompanies(companyResult.companies);
+      const defaultPipeline = result.pipelines.find((pipeline) => String(pipeline.id) === 'default') || result.pipelines[0];
+      const nextPipelineId = selectedPipelineId || String(defaultPipeline?.id || '');
+      setSelectedPipelineId(nextPipelineId);
+      if (!form.pipelineId && defaultPipeline) {
+        const firstStage = [...(defaultPipeline.stages || [])].sort(
+          (a, b) => Number(a.displayOrder || 0) - Number(b.displayOrder || 0),
+        )[0];
+        setForm((previous) => ({
+          ...previous,
+          pipelineId: String(defaultPipeline.id),
+          stageId: String(firstStage?.id || ''),
+        }));
+      }
+      setSelectedDealId((previous) => result.deals.some((deal) => deal.id === previous) ? previous : (result.deals[0]?.id || ''));
+      setMessage(`Loaded ${result.deals.length} HubSpot deals. ${result.newlyRegistered} new Pinbirds IDs assigned.`);
+      if (result.hasMore) setMessage((previous) => `${previous} More records are available; refine the list or sync again.`);
+    } catch (loadError) {
+      console.error('Deals HubSpot sync failed:', loadError);
+      setError(loadError instanceof Error ? loadError.message : 'Unable to load HubSpot deals.');
+    } finally {
+      setLoading(false);
+      setRefreshing(false);
+    }
+  }
 
-  const weightedPipeline = openDeals.reduce(
-    (sum, deal) =>
-      sum + deal.amount * (probabilities[deal.stage] || 0) / 100,
-    0
-  );
+  useEffect(() => {
+    const initialLoad = Promise.resolve().then(() => loadDeals());
+    return () => { void initialLoad; };
+    // The page performs its initial data load only once.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const filteredDeals = deals.filter((deal) => {
+    const matchesPipeline = !activePipeline || String(deal.pipelineId) === String(activePipeline.id);
+    const searchable = `${deal.name} ${deal.companyName} ${deal.contactName} ${deal.hubspotId} ${deal.pbId}`.toLowerCase();
+    return matchesPipeline && searchable.includes(search.toLowerCase()) && (ownerFilter === 'All' || deal.owner === ownerFilter);
+  });
+
+  const selectedDeal = deals.find((deal) => deal.id === selectedDealId) || filteredDeals[0] || null;
+  const formatCurrency = (amount) => new Intl.NumberFormat('en-IN', {
+    style: 'currency', currency: 'INR', maximumFractionDigits: 0,
+  }).format(amount || 0);
+  const isClosed = (deal) => deal.stageClosed || deal.stageProbability >= 100 || /closed won|closed lost/i.test(deal.stage);
+  const openDeals = deals.filter((deal) => !isClosed(deal));
+  const wonDeals = deals.filter((deal) => /closed won/i.test(deal.stage) || (deal.stageClosed && deal.stageProbability >= 100));
+  const weightedPipeline = openDeals.reduce((sum, deal) => sum + deal.amount * (deal.stageProbability || 0) / 100, 0);
+  const ownerOptions = [...new Set(deals.map((deal) => deal.owner).filter((owner) => owner && owner !== 'Unassigned'))];
 
   function updateDealForm(event) {
     const { name, value } = event.target;
-    setForm((previous) => ({ ...previous, [name]: value }));
+    setForm((previous) => ({
+      ...previous,
+      [name]: value,
+      ...(name === 'pipelineId' ? {
+        stageId: String([...(pipelines.find((pipeline) => String(pipeline.id) === String(value))?.stages || [])]
+          .sort((a, b) => Number(a.displayOrder || 0) - Number(b.displayOrder || 0))[0]?.id || ''),
+      } : {}),
+    }));
   }
 
-  function createDeal(event) {
+  async function createDeal(event) {
     event.preventDefault();
-
-    if (!form.name.trim() || Number(form.amount) <= 0) {
-      setMessage("Enter a deal name and a valid amount.");
+    if (!form.name.trim() || Number(form.amount) <= 0 || !form.pipelineId || !form.stageId) {
+      setMessage('Enter a deal name, a valid amount, pipeline and stage.');
       return;
     }
-
-    const newDeal = {
-      ...form,
-      id: `PB-DL-DEMO-${String(deals.length + 1).padStart(4, "0")}`,
-      amount: Number(form.amount),
-      probability: probabilities[form.stage],
-    };
-
-    setDeals((previous) => [newDeal, ...previous]);
-    setSelectedDealId(newDeal.id);
-    setShowForm(false);
-    setMessage("Demo deal created successfully.");
-    setForm(emptyForm);
+    setSaving(true);
+    setMessage('Creating deal in HubSpot…');
+    try {
+      const properties = {
+        dealname: form.name.trim(),
+        amount: String(Number(form.amount)),
+        pipeline: String(form.pipelineId),
+        dealstage: String(form.stageId),
+        description: form.notes.trim(),
+      };
+      if (form.closeDate) properties.closedate = String(Date.parse(`${form.closeDate}T00:00:00.000Z`));
+      const { data, error: invokeError } = await supabase.functions.invoke('hubspot-companies', {
+        body: { action: 'createDeal', properties, companyId: form.companyId || '', contactId: form.contactId || '' },
+      });
+      if (invokeError) throw new Error(invokeError.message || 'HubSpot deal creation failed.');
+      if (!data?.success) throw new Error(data?.error || 'HubSpot deal creation failed.');
+      hubSpotDealsCache = null;
+      hubSpotDealsPromise = null;
+      await loadDeals({ refresh: true });
+      setSelectedDealId(data.deal?.pb_id || String(data.deal?.id || ''));
+      setShowForm(false);
+      setForm((previous) => ({ ...previous, name: '', amount: '', closeDate: '', notes: '' }));
+      setMessage(`Deal created in HubSpot${data.deal?.pb_id ? ` · ${data.deal.pb_id}` : ''}.`);
+    } catch (createError) {
+      console.error('HubSpot deal creation failed:', createError);
+      setMessage(createError instanceof Error ? createError.message : 'Deal could not be created.');
+    } finally {
+      setSaving(false);
+    }
   }
 
-  function moveDeal(dealId, newStage) {
-    setDeals((previous) =>
-      previous.map((deal) =>
-        deal.id === dealId
-          ? {
-              ...deal,
-              stage: newStage,
-              probability: probabilities[newStage],
-            }
-          : deal
-      )
-    );
-
-    setSelectedDealId(dealId);
-    setDraggedDealId(null);
+  async function moveDeal(dealId, newStageId) {
+    const deal = deals.find((item) => item.id === dealId);
+    const newStage = activeStages.find((stage) => String(stage.id) === String(newStageId));
+    if (!deal || !newStage || String(deal.stageId) === String(newStageId)) return;
+    setMessage('Updating deal stage in HubSpot…');
+    try {
+      const { data, error: invokeError } = await supabase.functions.invoke('hubspot-companies', {
+        body: {
+          action: 'updateDealStage',
+          hubspotId: deal.hubspotId,
+          pipelineId: deal.pipelineId,
+          stageId: String(newStageId),
+        },
+      });
+      if (invokeError) throw new Error(invokeError.message || 'HubSpot stage update failed.');
+      if (!data?.success) throw new Error(data?.error || 'HubSpot stage update failed.');
+      setDeals((previous) => previous.map((item) => item.id === dealId ? {
+        ...item,
+        stageId: String(newStage.id),
+        stage: newStage.label,
+        stageProbability: Number(newStage.metadata?.probability || 0) * 100,
+        stageClosed: String(newStage.metadata?.isClosed || '').toLowerCase() === 'true',
+      } : item));
+      setSelectedDealId(dealId);
+      setMessage(`HubSpot deal moved to ${newStage.label}.`);
+    } catch (updateError) {
+      console.error('HubSpot deal stage update failed:', updateError);
+      setMessage(updateError instanceof Error ? updateError.message : 'Could not update deal stage.');
+    } finally {
+      setDraggedDealId(null);
+    }
   }
 
   return (
@@ -2799,373 +1503,128 @@ function DealsPipeline() {
         <div>
           <div className="eyebrow">SECTION 08 / REVENUE OPERATIONS</div>
           <h1>Deals & Pipeline<span>.</span></h1>
-          <p>Manage sales opportunities, proposals and client conversions.</p>
+          <p>Live sales opportunities synchronized with HubSpot.</p>
         </div>
-
-        <button
-          className="button-primary"
-          onClick={() => {
-            setMessage("");
-            setShowForm(true);
-          }}
-        >
-          <Plus size={16} /> Create deal
-        </button>
+        <div className="page-heading-actions">
+          <button className="button-secondary" onClick={() => loadDeals({ refresh: true })} disabled={loading || refreshing}>
+            {refreshing ? 'Syncing…' : 'Refresh / Sync'}
+          </button>
+          <button className="button-primary" onClick={() => { setMessage(''); setShowForm(true); }} disabled={!pipelines.length}>
+            <Plus size={16} /> Create deal
+          </button>
+        </div>
       </div>
 
+      <div className="integration-subtitle">{loading ? 'Loading HubSpot deals…' : `${deals.length} live HubSpot deals loaded · Pinbirds deal IDs assigned automatically`}</div>
+      {error && <div className="integration-alert" role="alert">HubSpot Deals: {error}</div>}
+
       <div className="deals-overview">
-        <div className="business-summary-card">
-          <span>OPEN DEALS</span>
-          <strong>{openDeals.length}</strong>
-        </div>
-
-        <div className="business-summary-card">
-          <span>PIPELINE VALUE</span>
-          <strong>{formatCurrency(openDeals.reduce((s, d) => s + d.amount, 0))}</strong>
-        </div>
-
-        <div className="business-summary-card">
-          <span>WEIGHTED PIPELINE</span>
-          <strong>{formatCurrency(weightedPipeline)}</strong>
-        </div>
-
-        <div className="business-summary-card">
-          <span>WON DEALS</span>
-          <strong>{wonDeals.length}</strong>
-        </div>
+        <div className="business-summary-card"><span>OPEN DEALS</span><strong>{openDeals.length}</strong></div>
+        <div className="business-summary-card"><span>PIPELINE VALUE</span><strong>{formatCurrency(openDeals.reduce((sum, deal) => sum + deal.amount, 0))}</strong></div>
+        <div className="business-summary-card"><span>WEIGHTED PIPELINE</span><strong>{formatCurrency(weightedPipeline)}</strong></div>
+        <div className="business-summary-card"><span>WON DEALS</span><strong>{wonDeals.length}</strong></div>
       </div>
 
       <section className="panel deals-board-panel">
         <div className="deals-toolbar">
           <div className="business-search">
             <Search size={16} />
-            <input
-              placeholder="Search deals or businesses..."
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-            />
+            <input placeholder="Search deals, companies or HubSpot IDs…" value={search} onChange={(event) => setSearch(event.target.value)} />
           </div>
-
-          <select
-            value={ownerFilter}
-            onChange={(event) => setOwnerFilter(event.target.value)}
-          >
-            <option value="All">All deal owners</option>
-            <option>Vedant</option>
-            <option>Shivam</option>
-            <option>Prasad</option>
+          <select aria-label="Deal pipeline" value={activePipeline?.id || ''} onChange={(event) => setSelectedPipelineId(event.target.value)}>
+            {pipelines.map((pipeline) => <option key={pipeline.id} value={pipeline.id}>{pipeline.label || pipeline.name || pipeline.id}</option>)}
           </select>
-
-          <span className="panel-tag">DEMO PIPELINE</span>
+          <select value={ownerFilter} onChange={(event) => setOwnerFilter(event.target.value)}>
+            <option value="All">All deal owners</option>
+            {ownerOptions.map((owner) => <option key={owner} value={owner}>{owner}</option>)}
+          </select>
+          <span className="panel-tag">LIVE HUBSPOT DATA</span>
         </div>
-
-        <p className="deals-board-hint">
-          Drag a deal card into another stage to update its sales progress.
-        </p>
-
-        <div className="kanban-board">
-          {dealStages.map((stage, stageIndex) => {
-            const stageDeals = filteredDeals.filter(
-              (deal) => deal.stage === stage
-            );
-
-            const stageValue = stageDeals.reduce(
-              (sum, deal) => sum + deal.amount,
-              0
-            );
-
+        <p className="deals-board-hint">Drag a deal into another stage or use the stage selector in its details. Changes are saved to HubSpot.</p>
+        {!loading && !activeStages.length && <div className="empty-message">No deal stages were returned for this HubSpot pipeline.</div>}
+        <div className="kanban-board" style={{ "--deal-stage-count": Math.max(activeStages.length, 1) }}>
+          {activeStages.map((stage, stageIndex) => {
+            const stageDeals = filteredDeals.filter((deal) => String(deal.stageId) === String(stage.id));
+            const stageValue = stageDeals.reduce((sum, deal) => sum + deal.amount, 0);
             return (
-              <div
-                className="kanban-column"
-                key={stage}
-                onDragOver={(event) => event.preventDefault()}
-                onDrop={() => {
-                  if (draggedDealId) moveDeal(draggedDealId, stage);
-                }}
-              >
+              <div className="kanban-column" key={stage.id} onDragOver={(event) => event.preventDefault()} onDrop={() => { if (draggedDealId) moveDeal(draggedDealId, String(stage.id)); }}>
                 <div className="kanban-column-header">
-                  <div>
-                    <span className="kanban-stage-number">
-                      {String(stageIndex + 1).padStart(2, "0")}
-                    </span>
-                    <strong>{stage}</strong>
-                  </div>
-
+                  <div><span className="kanban-stage-number">{String(stageIndex + 1).padStart(2, '0')}</span><strong>{stage.label}</strong></div>
                   <span className="kanban-count">{stageDeals.length}</span>
                 </div>
-
-                <div className="kanban-stage-value">
-                  {formatCurrency(stageValue)}
-                </div>
-
+                <div className="kanban-stage-value">{formatCurrency(stageValue)}</div>
                 <div className="kanban-cards">
-                  {stageDeals.map((deal) => {
-                    const company = prospects.find(
-                      (item) => item.id === deal.companyId
-                    );
-
-                    return (
-                      <div
-                        key={deal.id}
-                        className={`deal-card ${
-                          selectedDealId === deal.id ? "deal-card-selected" : ""
-                        }`}
-                        draggable
-                        onDragStart={() => setDraggedDealId(deal.id)}
-                        onDragEnd={() => setDraggedDealId(null)}
-                        onClick={() => setSelectedDealId(deal.id)}
-                      >
-                        <div className="deal-card-top">
-                          <span>{deal.id}</span>
-                          <span className="drag-indicator">⠿</span>
-                        </div>
-
-                        <strong className="deal-card-name">{deal.name}</strong>
-
-                        <span className="deal-company">
-                          {company?.name || "Unlinked business"}
-                        </span>
-
-                        <div className="deal-card-amount">
-                          {formatCurrency(deal.amount)}
-                        </div>
-
-                        <div className="deal-card-footer">
-                          <span>{deal.owner}</span>
-                          <span>{deal.closeDate || "No close date"}</span>
-                        </div>
-                      </div>
-                    );
-                  })}
-
-                  {stageDeals.length === 0 && (
-                    <div className="kanban-empty">
-                      Drop deal here
+                  {stageDeals.map((deal) => (
+                    <div key={deal.id} className={`deal-card ${selectedDealId === deal.id ? 'deal-card-selected' : ''}`} draggable onDragStart={() => setDraggedDealId(deal.id)} onDragEnd={() => setDraggedDealId(null)} onClick={() => setSelectedDealId(deal.id)}>
+                      <div className="deal-card-top"><span>{deal.pbId || `HS ${deal.hubspotId}`}</span><span className="drag-indicator">⠿</span></div>
+                      <strong className="deal-card-name">{deal.name}</strong>
+                      <span className="deal-company">{deal.companyName}</span>
+                      <div className="deal-card-amount">{formatCurrency(deal.amount)}</div>
+                      <div className="deal-card-footer"><span>{deal.owner}</span><span>{deal.closeDate || 'No close date'}</span></div>
                     </div>
-                  )}
+                  ))}
+                  {stageDeals.length === 0 && <div className="kanban-empty">No deals in this stage</div>}
                 </div>
               </div>
             );
           })}
         </div>
+        {!loading && filteredDeals.length === 0 && <div className="empty-message">No HubSpot deals found in this pipeline.</div>}
       </section>
 
       {selectedDeal && (
         <section className="panel deal-detail-panel">
           <div className="panel-heading">
-            <div>
-              <span className="eyebrow">SELECTED OPPORTUNITY / DEMO</span>
-              <h2>{selectedDeal.name}</h2>
-            </div>
-            <span className="panel-tag">{selectedDeal.id}</span>
+            <div><span className="eyebrow">SELECTED OPPORTUNITY / LIVE HUBSPOT</span><h2>{selectedDeal.name}</h2><span className="small-disclaimer">{selectedDeal.pbId || 'Pinbirds ID pending'} · HubSpot {selectedDeal.hubspotId}</span></div>
+            <span className="panel-tag">{selectedDeal.stage}</span>
           </div>
-
           <div className="deal-detail-grid">
-            <div>
-              <span>DEAL VALUE</span>
-              <strong>{formatCurrency(selectedDeal.amount)}</strong>
-            </div>
-
-            <div>
-              <span>ASSOCIATED COMPANY</span>
-              <strong>
-                {prospects.find((item) => item.id === selectedDeal.companyId)?.name || "Unlinked"}
-              </strong>
-            </div>
-
-            <div>
-              <span>SERVICE CATEGORY</span>
-              <strong>{selectedDeal.service}</strong>
-            </div>
-
-            <div>
-              <span>DEAL OWNER</span>
-              <strong>{selectedDeal.owner}</strong>
-            </div>
-
-            <div>
-              <span>CURRENT STAGE</span>
-              <strong>{selectedDeal.stage}</strong>
-            </div>
-
-            <div>
-              <span>WIN PROBABILITY</span>
-              <strong>{selectedDeal.probability}%</strong>
-            </div>
-
-            <div>
-              <span>EXPECTED CLOSE DATE</span>
-              <strong>{selectedDeal.closeDate || "Not scheduled"}</strong>
-            </div>
+            <div><span>DEAL VALUE</span><strong>{formatCurrency(selectedDeal.amount)}</strong></div>
+            <div><span>ASSOCIATED COMPANY</span><strong>{selectedDeal.companyName}</strong></div>
+            <div><span>ASSOCIATED CONTACT</span><strong>{selectedDeal.contactName}</strong></div>
+            <div><span>DEAL OWNER</span><strong>{selectedDeal.owner}</strong></div>
+            <div><span>CURRENT PIPELINE</span><strong>{selectedDeal.pipelineName}</strong></div>
+            <div><span>WIN PROBABILITY</span><strong>{Math.round(selectedDeal.stageProbability)}%</strong></div>
+            <div><span>EXPECTED CLOSE DATE</span><strong>{selectedDeal.closeDate || 'Not scheduled'}</strong></div>
+            <div><span>DEAL TYPE</span><strong>{selectedDeal.service}</strong></div>
           </div>
-
-          <div className="deal-notes">
-            <span>OPPORTUNITY NOTES</span>
-            <p>{selectedDeal.notes || "No notes recorded."}</p>
-          </div>
-
-          <label className="deal-stage-control">
-            Change deal stage
-            <select
-              value={selectedDeal.stage}
-              onChange={(event) =>
-                moveDeal(selectedDeal.id, event.target.value)
-              }
-            >
-              {dealStages.map((stage) => (
-                <option key={stage}>{stage}</option>
-              ))}
-            </select>
-          </label>
+          <div className="deal-notes"><span>DEAL DESCRIPTION</span><p>{selectedDeal.notes || 'No description recorded in HubSpot.'}</p></div>
+          {String(selectedDeal.pipelineId) === String(activePipeline?.id) && (
+            <label className="deal-stage-control">Change deal stage
+              <select value={selectedDeal.stageId} onChange={(event) => moveDeal(selectedDeal.id, event.target.value)}>
+                {activeStages.map((stage) => <option key={stage.id} value={stage.id}>{stage.label}</option>)}
+              </select>
+            </label>
+          )}
         </section>
       )}
 
-      {message && <p className="call-message">{message}</p>}
+      {message && <p className="call-message" role="status">{message}</p>}
 
       {showForm && (
         <div className="business-modal-backdrop">
           <div className="business-modal">
-            <div className="panel-heading">
-              <div>
-                <span className="eyebrow">NEW OPPORTUNITY / DEMO</span>
-                <h2>Create a deal</h2>
-              </div>
-
-              <button
-                type="button"
-                className="modal-close"
-                onClick={() => setShowForm(false)}
-              >
-                ×
-              </button>
-            </div>
-
+            <div className="panel-heading"><div><span className="eyebrow">NEW OPPORTUNITY / HUBSPOT</span><h2>Create a deal</h2></div><button type="button" className="modal-close" onClick={() => setShowForm(false)}>×</button></div>
             <form onSubmit={createDeal}>
               <div className="business-form-grid">
-                <label>
-                  Deal name *
-                  <input
-                    name="name"
-                    value={form.name}
-                    onChange={updateDealForm}
-                    placeholder="ABC Clinic — Reels Production"
-                    required
-                  />
-                </label>
-
-                <label>
-                  Associated business
-                  <select
-                    name="companyId"
-                    value={form.companyId}
-                    onChange={updateDealForm}
-                  >
-                    {prospects.map((company) => (
-                      <option key={company.id} value={company.id}>
-                        {company.name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
-                <label>
-                  Service category
-                  <select
-                    name="service"
-                    value={form.service}
-                    onChange={updateDealForm}
-                  >
-                    {serviceCatalog.map((item) => (
-                      <option key={item.name}>{item.name}</option>
-                    ))}
-                  </select>
-                </label>
-
-                <label>
-                  Proposed deal value (INR) *
-                  <input
-                    type="number"
-                    min="1"
-                    name="amount"
-                    value={form.amount}
-                    onChange={updateDealForm}
-                    placeholder="20000"
-                    required
-                  />
-                </label>
-
-                <label>
-                  Deal stage
-                  <select
-                    name="stage"
-                    value={form.stage}
-                    onChange={updateDealForm}
-                  >
-                    {dealStages.map((stage) => (
-                      <option key={stage}>{stage}</option>
-                    ))}
-                  </select>
-                </label>
-
-                <label>
-                  Deal owner
-                  <select
-                    name="owner"
-                    value={form.owner}
-                    onChange={updateDealForm}
-                  >
-                    <option>Prasad</option>
-                    <option>Vedant</option>
-                    <option>Shivam</option>
-                  </select>
-                </label>
-
-                <label>
-                  Expected closing date
-                  <input
-                    type="date"
-                    name="closeDate"
-                    value={form.closeDate}
-                    onChange={updateDealForm}
-                  />
-                </label>
-
-                <label>
-                  Opportunity notes
-                  <input
-                    name="notes"
-                    value={form.notes}
-                    onChange={updateDealForm}
-                    placeholder="Client requirements and notes"
-                  />
-                </label>
+                <label>Deal name *<input name="name" value={form.name} onChange={updateDealForm} placeholder="Skinzone — Social Media Management" required /></label>
+                <label>Associated company<select name="companyId" value={form.companyId} onChange={updateDealForm}><option value="">No company association</option>{companies.map((company) => <option key={company.hubspotId} value={company.hubspotId}>{company.name}</option>)}</select></label>
+                <label>Associated contact<select name="contactId" value={form.contactId} onChange={updateDealForm}><option value="">No contact association</option>{contacts.map((contact) => <option key={contact.hubspotId} value={contact.hubspotId}>{`${contact.firstName} ${contact.lastName}`.trim() || contact.email || `HubSpot ${contact.hubspotId}`}</option>)}</select></label>
+                <label>Pipeline<select name="pipelineId" value={form.pipelineId} onChange={updateDealForm} required>{pipelines.map((pipeline) => <option key={pipeline.id} value={pipeline.id}>{pipeline.label || pipeline.name || pipeline.id}</option>)}</select></label>
+                <label>Deal stage<select name="stageId" value={form.stageId} onChange={updateDealForm} required>{[...(pipelines.find((pipeline) => String(pipeline.id) === String(form.pipelineId))?.stages || [])].sort((a, b) => Number(a.displayOrder || 0) - Number(b.displayOrder || 0)).map((stage) => <option key={stage.id} value={stage.id}>{stage.label}</option>)}</select></label>
+                <label>Deal value (INR) *<input type="number" min="1" name="amount" value={form.amount} onChange={updateDealForm} placeholder="20000" required /></label>
+                <label>Expected closing date<input type="date" name="closeDate" value={form.closeDate} onChange={updateDealForm} /></label>
+                <label className="full-width">Deal description<textarea name="notes" value={form.notes} onChange={updateDealForm} placeholder="Client requirements, services and proposal notes" rows="3" /></label>
               </div>
-
-              <div className="business-form-actions">
-                <button
-                  type="button"
-                  className="button-secondary"
-                  onClick={() => setShowForm(false)}
-                >
-                  Cancel
-                </button>
-
-                <button type="submit" className="button-primary">
-                  <Plus size={15} /> Save demo deal
-                </button>
-              </div>
+              <div className="business-form-actions"><button type="button" className="button-secondary" onClick={() => setShowForm(false)} disabled={saving}>Cancel</button><button type="submit" className="button-primary" disabled={saving}>{saving ? 'Saving…' : <><Plus size={15} /> Save in HubSpot</>}</button></div>
             </form>
-
-            <p className="small-disclaimer">
-              This creates a temporary demonstration deal. HubSpot is not connected.
-            </p>
+            <p className="small-disclaimer">The deal will be created in HubSpot and assigned a Pinbirds deal ID.</p>
           </div>
         </div>
       )}
     </div>
   );
 }
-
 
 function getActivityDateOffset(offset) {
   const date = new Date();
@@ -3178,194 +1637,213 @@ function getActivityDateOffset(offset) {
   return `${year}-${month}-${day}`;
 }
 
-const initialActivities = [
-  {
-    id: "PB-ACT-DEMO-0001",
-    type: "Task",
-    title: "Follow up with ABC Skin Clinic",
-    companyId: prospects[0].id,
-    contactId: demoContacts[0].id,
-    owner: "Prasad",
-    dueDate: getActivityDateOffset(0),
-    dueTime: "11:00",
-    priority: "High",
-    status: "Pending",
-    notes: "Discuss Instagram management and professional reels production.",
-  },
-  {
-    id: "PB-ACT-DEMO-0002",
-    type: "Call",
-    title: "Call Bright Dental Studio",
-    companyId: prospects[1].id,
-    contactId: demoContacts[1].id,
-    owner: "Prasad",
-    dueDate: getActivityDateOffset(-1),
-    dueTime: "10:30",
-    priority: "Medium",
-    status: "Pending",
-    notes: "Previous conversation requested a callback.",
-  },
-  {
-    id: "PB-ACT-DEMO-0003",
-    type: "Meeting",
-    title: "Discovery meeting - Urban Skin",
-    companyId: prospects[2].id,
-    contactId: demoContacts[2].id,
-    owner: "Vedant",
-    dueDate: getActivityDateOffset(1),
-    dueTime: "15:00",
-    priority: "High",
-    status: "Scheduled",
-    notes: "Discuss AI campaign creatives and performance marketing.",
-  },
-  {
-    id: "PB-ACT-DEMO-0004",
-    type: "Note",
-    title: "Marketing requirements recorded",
-    companyId: prospects[0].id,
-    contactId: demoContacts[0].id,
-    owner: "Prasad",
-    dueDate: getActivityDateOffset(0),
-    dueTime: "09:30",
-    priority: "Low",
-    status: "Completed",
-    notes: "Prospect is interested in a monthly social media management package.",
-  },
-];
+function mapHubSpotActivity(record, companyByHubSpotId, contactByHubSpotId) {
+  const properties = record?.properties || {};
+  const companyHubSpotId = String(record?.associations?.companies?.results?.[0]?.id || "");
+  const contactHubSpotId = String(record?.associations?.contacts?.results?.[0]?.id || "");
+  const company = companyHubSpotId ? companyByHubSpotId.get(companyHubSpotId) : null;
+  const contact = contactHubSpotId ? contactByHubSpotId.get(contactHubSpotId) : null;
+  const rawTimestamp = Number(properties.hs_timestamp || properties.hs_createdate || record.createdAt || 0);
+  const due = Number.isFinite(rawTimestamp) && rawTimestamp > 0 ? new Date(rawTimestamp) : null;
+  const typeMap = {
+    TODO: "Task",
+    CALL: "Call reminder",
+    EMAIL: "Email reminder",
+    LINKEDIN_MESSAGE: "LinkedIn reminder",
+    WHATS_APP: "WhatsApp reminder",
+  };
+  const statusMap = {
+    NOT_STARTED: "Pending",
+    IN_PROGRESS: "In progress",
+    COMPLETED: "Completed",
+    WAITING: "Waiting",
+    DEFERRED: "Deferred",
+  };
+  const priorityMap = { HIGH: "High", MEDIUM: "Medium", LOW: "Low" };
+  return {
+    id: record.pb_id || `HS-${record.id}`,
+    pbId: record.pb_id || "",
+    hubspotId: String(record.id || ""),
+    type: typeMap[String(properties.hs_task_type || "TODO").toUpperCase()] || "Task",
+    title: properties.hs_task_subject || "Untitled follow-up",
+    companyId: company?.id || "",
+    companyHubSpotId,
+    companyName: company?.name || (companyHubSpotId ? "Associated company" : "Not associated"),
+    contactId: contact?.id || "",
+    contactHubSpotId,
+    contactName: contact
+      ? `${contact.firstName} ${contact.lastName}`.trim() || contact.email || "Associated contact"
+      : (contactHubSpotId ? "Associated contact" : "Not associated"),
+    ownerId: String(properties.hubspot_owner_id || ""),
+    owner: properties.hubspot_owner_id ? `HubSpot owner ${properties.hubspot_owner_id}` : "Unassigned",
+    dueDate: due && !Number.isNaN(due.getTime()) ? `${due.getFullYear()}-${String(due.getMonth() + 1).padStart(2, "0")}-${String(due.getDate()).padStart(2, "0")}` : "",
+    dueTime: due && !Number.isNaN(due.getTime()) ? `${String(due.getHours()).padStart(2, "0")}:${String(due.getMinutes()).padStart(2, "0")}` : "",
+    priority: priorityMap[String(properties.hs_task_priority || "MEDIUM").toUpperCase()] || "Medium",
+    status: statusMap[String(properties.hs_task_status || "NOT_STARTED").toUpperCase()] || "Pending",
+    notes: properties.hs_task_body || "",
+    createdAt: record.createdAt || "",
+  };
+}
 
 function Activities() {
-  const [activities, setActivities] = useState(initialActivities);
+  const [activities, setActivities] = useState([]);
+  const [companies, setCompanies] = useState([]);
+  const [contacts, setContacts] = useState([]);
   const [search, setSearch] = useState("");
   const [typeFilter, setTypeFilter] = useState("All");
   const [statusFilter, setStatusFilter] = useState("All");
   const [ownerFilter, setOwnerFilter] = useState("All");
-  const [selectedId, setSelectedId] = useState(initialActivities[0].id);
+  const [selectedId, setSelectedId] = useState("");
   const [showForm, setShowForm] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [message, setMessage] = useState("");
 
   const today = getActivityDateOffset(0);
-
   const emptyForm = {
     type: "Task",
     title: "",
-    companyId: prospects[0]?.id || "",
-    contactId: "",
-    owner: "Prasad",
+    companyHubSpotId: "",
+    contactHubSpotId: "",
     dueDate: today,
     dueTime: "11:00",
-    priority: "Medium",
+    priority: "MEDIUM",
     notes: "",
   };
-
   const [form, setForm] = useState(emptyForm);
 
-  const getCompany = (companyId) =>
-    prospects.find((item) => item.id === companyId);
+  async function loadActivities(force = false) {
+    setLoading(true);
+    setError("");
+    setMessage("");
+    try {
+      const companyResult = await syncHubSpotCompanies({ force });
+      const contactResult = await syncHubSpotContacts({ force: false });
+      setCompanies(companyResult.companies || []);
+      setContacts(contactResult.contacts || []);
 
-  const getContact = (contactId) =>
-    demoContacts.find((item) => item.id === contactId);
+      const records = [];
+      let cursor = null;
+      let pageCount = 0;
+      let createdIds = 0;
+      do {
+        const body = { action: "syncActivities", limit: 100 };
+        if (cursor) body.after = cursor;
+        const { data, error: invokeError } = await supabase.functions.invoke("hubspot-companies", { body });
+        if (invokeError) throw new Error(invokeError.message || "Unable to reach the HubSpot Activities integration.");
+        if (!data?.success) throw new Error(data?.error || "HubSpot Activities synchronization failed.");
+        if (Array.isArray(data.activities)) records.push(...data.activities);
+        createdIds += Number(data.newlyRegistered || 0);
+        cursor = data.paging?.next?.after || null;
+        pageCount += 1;
+      } while (cursor && pageCount < 20);
+
+      const companyByHubSpotId = new Map((companyResult.companies || []).map((item) => [String(item.hubspotId), item]));
+      const contactByHubSpotId = new Map((contactResult.contacts || []).map((item) => [String(item.hubspotId), item]));
+      const mapped = records.map((record) => mapHubSpotActivity(record, companyByHubSpotId, contactByHubSpotId));
+      mapped.sort((a, b) => (a.dueDate || "9999-12-31").localeCompare(b.dueDate || "9999-12-31"));
+      setActivities(mapped);
+      setSelectedId((current) => mapped.some((item) => item.id === current) ? current : (mapped[0]?.id || ""));
+      setMessage(`Loaded ${mapped.length} HubSpot tasks. ${createdIds} new Pinbirds activity IDs assigned.`);
+    } catch (loadError) {
+      setError(loadError instanceof Error ? loadError.message : "Unable to load HubSpot activities.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    Promise.resolve().then(() => loadActivities(false));
+  }, []);
 
   const getStatus = (activity) => {
     if (activity.status === "Completed") return "Completed";
-
-    if (
-      activity.type !== "Meeting" &&
-      activity.dueDate < today
-    ) {
-      return "Overdue";
-    }
-
+    if (activity.dueDate && activity.dueDate < today) return "Overdue";
     return activity.status;
   };
 
   const filteredActivities = activities.filter((activity) => {
-    const company = getCompany(activity.companyId);
-    const contact = getContact(activity.contactId);
+    const searchable = [activity.title, activity.type, activity.notes, activity.companyName, activity.contactName, activity.id].join(" ").toLowerCase();
     const status = getStatus(activity);
-
-    const searchable = [
-      activity.title,
-      activity.type,
-      activity.notes,
-      company?.name || "",
-      contact ? `${contact.firstName} ${contact.lastName}` : "",
-    ].join(" ").toLowerCase();
-
-    return (
-      searchable.includes(search.toLowerCase()) &&
+    return searchable.includes(search.toLowerCase()) &&
       (typeFilter === "All" || activity.type === typeFilter) &&
       (statusFilter === "All" || status === statusFilter) &&
-      (ownerFilter === "All" || activity.owner === ownerFilter)
-    );
+      (ownerFilter === "All" || (ownerFilter === "Unassigned" ? activity.owner === "Unassigned" : activity.owner !== "Unassigned"));
   });
 
-  const selectedActivity =
-    activities.find((activity) => activity.id === selectedId);
-
-  const dueToday = activities.filter(
-    (item) =>
-      item.dueDate === today &&
-      item.status !== "Completed" &&
-      item.type !== "Meeting"
-  ).length;
-
-  const overdueCount = activities.filter(
-    (item) => getStatus(item) === "Overdue"
-  ).length;
-
-  const completedCount = activities.filter(
-    (item) => item.status === "Completed"
-  ).length;
-
-  const upcomingMeetings = activities.filter(
-    (item) =>
-      item.type === "Meeting" &&
-      item.status === "Scheduled" &&
-      item.dueDate >= today
-  ).length;
+  const selectedActivity = activities.find((activity) => activity.id === selectedId) || null;
+  const dueToday = activities.filter((item) => item.dueDate === today && getStatus(item) !== "Completed").length;
+  const overdueCount = activities.filter((item) => getStatus(item) === "Overdue").length;
+  const completedCount = activities.filter((item) => item.status === "Completed").length;
+  const upcomingCount = activities.filter((item) => item.dueDate > today && item.status !== "Completed").length;
 
   function updateActivityForm(event) {
     const { name, value } = event.target;
-    setForm((previous) => ({
-      ...previous,
-      [name]: value,
-    }));
+    setForm((previous) => ({ ...previous, [name]: value }));
   }
 
-  function saveActivity(event) {
+  async function saveActivity(event) {
     event.preventDefault();
-
-    if (!form.title.trim()) return;
-
-    const newActivity = {
-      ...form,
-      id: `PB-ACT-DEMO-${String(activities.length + 1).padStart(4, "0")}`,
-      status: form.type === "Meeting" ? "Scheduled" : "Pending",
-    };
-
-    setActivities((previous) => [newActivity, ...previous]);
-    setSelectedId(newActivity.id);
-    setShowForm(false);
-    setForm(emptyForm);
+    if (!form.title.trim() || !form.dueDate) return;
+    setSaving(true);
+    setError("");
+    setMessage("");
+    try {
+      const dueTimestamp = new Date(`${form.dueDate}T${form.dueTime || "09:00"}`).getTime();
+      if (!Number.isFinite(dueTimestamp)) throw new Error("Enter a valid due date and time.");
+      const taskType = form.type === "Call reminder" ? "CALL" : form.type === "Email reminder" ? "EMAIL" : "TODO";
+      const { data, error: invokeError } = await supabase.functions.invoke("hubspot-companies", {
+        body: {
+          action: "createActivity",
+          properties: {
+            hs_task_subject: form.title.trim(),
+            hs_task_body: form.notes.trim(),
+            hs_task_type: taskType,
+            hs_task_status: "NOT_STARTED",
+            hs_task_priority: form.priority,
+            hs_timestamp: String(dueTimestamp),
+          },
+          companyId: form.companyHubSpotId || undefined,
+          contactId: form.contactHubSpotId || undefined,
+        },
+      });
+      if (invokeError) throw new Error(invokeError.message || "Unable to create the HubSpot task.");
+      if (!data?.success) throw new Error(data?.error || "HubSpot did not create the task.");
+      setShowForm(false);
+      setForm(emptyForm);
+      await loadActivities(true);
+      setMessage(`Created ${data.activity?.pb_id || "HubSpot task"} in HubSpot.`);
+    } catch (saveError) {
+      setError(saveError instanceof Error ? saveError.message : "Unable to save activity.");
+    } finally {
+      setSaving(false);
+    }
   }
 
-  function markCompleted(activityId) {
-    setActivities((previous) =>
-      previous.map((activity) =>
-        activity.id === activityId
-          ? { ...activity, status: "Completed" }
-          : activity
-      )
-    );
+  async function markCompleted(activity) {
+    setSaving(true);
+    setError("");
+    setMessage("");
+    try {
+      const { data, error: invokeError } = await supabase.functions.invoke("hubspot-companies", {
+        body: { action: "updateActivityStatus", hubspotId: activity.hubspotId, status: "COMPLETED" },
+      });
+      if (invokeError) throw new Error(invokeError.message || "Unable to update the HubSpot task.");
+      if (!data?.success) throw new Error(data?.error || "HubSpot did not update the task.");
+      await loadActivities(true);
+      setMessage(`${activity.pbId || activity.id} marked completed in HubSpot.`);
+    } catch (updateError) {
+      setError(updateError instanceof Error ? updateError.message : "Unable to complete activity.");
+    } finally {
+      setSaving(false);
+    }
   }
 
   const formatDate = (date) => {
     if (!date) return "Not scheduled";
-
-    return new Date(`${date}T00:00:00`).toLocaleDateString("en-IN", {
-      day: "2-digit",
-      month: "short",
-      year: "numeric",
-    });
+    const parsed = new Date(`${date}T00:00:00`);
+    return Number.isNaN(parsed.getTime()) ? "Not scheduled" : parsed.toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" });
   };
 
   return (
@@ -3374,2109 +1852,193 @@ function Activities() {
         <div>
           <div className="eyebrow">SECTION 09 / ACTIVITY MANAGEMENT</div>
           <h1>Activities & Follow-ups<span>.</span></h1>
-          <p>Manage calls, meetings, tasks and team follow-up responsibilities.</p>
+          <p>Manage HubSpot tasks, call reminders and email follow-ups.</p>
+          <div className="integration-subtitle">{loading ? "Synchronizing HubSpot tasks…" : `${activities.length} live HubSpot tasks loaded · Pinbirds activity IDs assigned automatically`}</div>
         </div>
-
-        <button
-          className="button-primary"
-          onClick={() => setShowForm(true)}
-        >
-          <Plus size={16} /> Create activity
-        </button>
+        <div className="page-heading-actions">
+          <button className="button-secondary" onClick={() => loadActivities(true)} disabled={loading || saving}>Refresh / Sync</button>
+          <button className="button-primary" onClick={() => setShowForm(true)} disabled={loading || saving}><Plus size={16} /> Create follow-up</button>
+        </div>
       </div>
 
       <div className="activity-summary">
-        <div className="business-summary-card">
-          <span>TOTAL ACTIVITIES</span>
-          <strong>{activities.length}</strong>
-        </div>
-
-        <div className="business-summary-card">
-          <span>DUE TODAY</span>
-          <strong>{dueToday}</strong>
-        </div>
-
-        <div className="business-summary-card">
-          <span>OVERDUE</span>
-          <strong>{overdueCount}</strong>
-        </div>
-
-        <div className="business-summary-card">
-          <span>COMPLETED</span>
-          <strong>{completedCount}</strong>
-        </div>
-
-        <div className="business-summary-card">
-          <span>UPCOMING MEETINGS</span>
-          <strong>{upcomingMeetings}</strong>
-        </div>
+        <div className="business-summary-card"><span>TOTAL ACTIVITIES</span><strong>{activities.length}</strong></div>
+        <div className="business-summary-card"><span>DUE TODAY</span><strong>{dueToday}</strong></div>
+        <div className="business-summary-card"><span>OVERDUE</span><strong>{overdueCount}</strong></div>
+        <div className="business-summary-card"><span>COMPLETED</span><strong>{completedCount}</strong></div>
+        <div className="business-summary-card"><span>UPCOMING</span><strong>{upcomingCount}</strong></div>
       </div>
 
       <section className="panel activities-table-panel">
         <div className="panel-heading">
-          <div>
-            <span className="eyebrow">TEAM OPERATIONS</span>
-            <h2>Activity register</h2>
-          </div>
-          <span className="panel-tag">DEMO RECORDS</span>
+          <div><span className="eyebrow">LIVE HUBSPOT TASKS</span><h2>Activity register</h2></div>
+          <span className="panel-tag">LIVE HUBSPOT DATA</span>
         </div>
-
         <div className="activities-toolbar">
-          <div className="business-search">
-            <Search size={16} />
-            <input
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-              placeholder="Search tasks, businesses or contacts..."
-            />
-          </div>
-
-          <select
-            value={typeFilter}
-            onChange={(event) => setTypeFilter(event.target.value)}
-          >
-            <option value="All">All types</option>
-            <option>Task</option>
-            <option>Call</option>
-            <option>Meeting</option>
-            <option>Note</option>
+          <div className="business-search"><Search size={16} /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search tasks, businesses or contacts…" /></div>
+          <select value={typeFilter} onChange={(event) => setTypeFilter(event.target.value)}>
+            <option value="All">All types</option><option>Task</option><option>Call reminder</option><option>Email reminder</option><option>LinkedIn reminder</option><option>WhatsApp reminder</option>
           </select>
-
-          <select
-            value={statusFilter}
-            onChange={(event) => setStatusFilter(event.target.value)}
-          >
-            <option value="All">All statuses</option>
-            <option>Pending</option>
-            <option>Scheduled</option>
-            <option>Overdue</option>
-            <option>Completed</option>
+          <select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)}>
+            <option value="All">All statuses</option><option>Pending</option><option>In progress</option><option>Waiting</option><option>Deferred</option><option>Overdue</option><option>Completed</option>
           </select>
-
-          <select
-            value={ownerFilter}
-            onChange={(event) => setOwnerFilter(event.target.value)}
-          >
-            <option value="All">All team members</option>
-            <option>Prasad</option>
-            <option>Vedant</option>
-            <option>Shivam</option>
-            <option>Editor</option>
-            <option>Cinematographer</option>
-            <option>Social Media Manager</option>
-          </select>
+          <select value={ownerFilter} onChange={(event) => setOwnerFilter(event.target.value)}><option value="All">All owners</option><option value="Unassigned">Unassigned</option><option value="Assigned">Assigned</option></select>
         </div>
-
-        <div className="business-result-count">
-          Showing {filteredActivities.length} of {activities.length} activities
-          <span>DEMO DATA</span>
-        </div>
-
+        <div className="business-result-count">Showing {filteredActivities.length} of {activities.length} HubSpot activities<span>LIVE DATA</span></div>
         <div className="table-scroll">
           <table className="activities-table">
-            <thead>
-              <tr>
-                <th>ACTIVITY</th>
-                <th>TYPE</th>
-                <th>BUSINESS</th>
-                <th>ASSIGNED TO</th>
-                <th>DUE DATE</th>
-                <th>PRIORITY</th>
-                <th>STATUS</th>
-                <th>ACTION</th>
-              </tr>
-            </thead>
-
+            <thead><tr><th>ACTIVITY / PINBIRDS ID</th><th>TYPE</th><th>BUSINESS</th><th>CONTACT</th><th>DUE DATE</th><th>PRIORITY</th><th>STATUS</th><th>ACTION</th></tr></thead>
             <tbody>
               {filteredActivities.map((activity) => {
-                const company = getCompany(activity.companyId);
                 const status = getStatus(activity);
-
-                return (
-                  <tr
-                    key={activity.id}
-                    className={selectedId === activity.id ? "selected-business-row" : ""}
-                  >
-                    <td>
-                      <button
-                        className="business-name-button"
-                        onClick={() => setSelectedId(activity.id)}
-                      >
-                        <strong>{activity.title}</strong>
-                        <small>{activity.id}</small>
-                      </button>
-                    </td>
-
-                    <td><span className="activity-type-tag">{activity.type}</span></td>
-                    <td>{company?.name || "Not associated"}</td>
-                    <td>{activity.owner}</td>
-                    <td>{formatDate(activity.dueDate)}</td>
-
-                    <td>
-                      <span className={`priority ${activity.priority.toLowerCase()}`}>
-                        {activity.priority}
-                      </span>
-                    </td>
-
-                    <td>
-                      <span className={`status status-${status.toLowerCase().replace(" ", "-")}`}>
-                        {status}
-                      </span>
-                    </td>
-
-                    <td>
-                      {status !== "Completed" ? (
-                        <button
-                          className="view-business-button"
-                          onClick={() => markCompleted(activity.id)}
-                        >
-                          Complete
-                        </button>
-                      ) : (
-                        <span className="activity-completed-label">Done ✓</span>
-                      )}
-                    </td>
-                  </tr>
-                );
+                return <tr key={activity.id} className={selectedId === activity.id ? "selected-business-row" : ""}>
+                  <td><button className="business-name-button" onClick={() => setSelectedId(activity.id)}><strong>{activity.title}</strong><small>{activity.pbId || activity.id}</small></button></td>
+                  <td><span className="activity-type-tag">{activity.type}</span></td>
+                  <td>{activity.companyName}</td><td>{activity.contactName}</td><td>{formatDate(activity.dueDate)}{activity.dueTime ? ` · ${activity.dueTime}` : ""}</td>
+                  <td><span className={`priority ${activity.priority.toLowerCase()}`}>{activity.priority}</span></td>
+                  <td><span className={`status status-${status.toLowerCase().replaceAll(" ", "-")}`}>{status}</span></td>
+                  <td>{status !== "Completed" ? <button className="view-business-button" onClick={() => markCompleted(activity)} disabled={saving}>Complete</button> : <span className="activity-completed-label">Done ✓</span>}</td>
+                </tr>;
               })}
-
-              {filteredActivities.length === 0 && (
-                <tr>
-                  <td colSpan="8">
-                    <div className="empty-message">
-                      No activities match your search or filters.
-                    </div>
-                  </td>
-                </tr>
-              )}
+              {!loading && filteredActivities.length === 0 && <tr><td colSpan="8"><div className="empty-message">{error ? "Activities could not be loaded." : "No HubSpot tasks match your search or filters."}</div></td></tr>}
             </tbody>
           </table>
         </div>
+        {loading && <div className="empty-message">Loading activities from HubSpot…</div>}
+        {error && <div className="integration-error" role="alert">{error}</div>}
+        {message && !error && <div className="integration-success" role="status">{message}</div>}
       </section>
 
-      {selectedActivity && (
-        <section className="panel activity-detail-panel">
-          <div className="panel-heading">
-            <div>
-              <span className="eyebrow">ACTIVITY DETAIL / DEMO</span>
-              <h2>{selectedActivity.title}</h2>
-            </div>
-            <span className={`status status-${getStatus(selectedActivity).toLowerCase().replace(" ", "-")}`}>
-              {getStatus(selectedActivity)}
-            </span>
-          </div>
-
-          <div className="activity-detail-grid">
-            <div>
-              <span>ACTIVITY ID</span>
-              <strong>{selectedActivity.id}</strong>
-            </div>
-            <div>
-              <span>TYPE</span>
-              <strong>{selectedActivity.type}</strong>
-            </div>
-            <div>
-              <span>ASSOCIATED BUSINESS</span>
-              <strong>{getCompany(selectedActivity.companyId)?.name || "Not associated"}</strong>
-            </div>
-            <div>
-              <span>ASSOCIATED CONTACT</span>
-              <strong>
-                {(() => {
-                  const contact = getContact(selectedActivity.contactId);
-                  return contact
-                    ? `${contact.firstName} ${contact.lastName}`
-                    : "Not associated";
-                })()}
-              </strong>
-            </div>
-            <div>
-              <span>ASSIGNED TO</span>
-              <strong>{selectedActivity.owner}</strong>
-            </div>
-            <div>
-              <span>DUE DATE & TIME</span>
-              <strong>
-                {formatDate(selectedActivity.dueDate)} · {selectedActivity.dueTime || "--"}
-              </strong>
-            </div>
-          </div>
-
-          <div className="activity-notes">
-            <span>DESCRIPTION / NOTES</span>
-            <p>{selectedActivity.notes || "No notes recorded."}</p>
-          </div>
-
-          {selectedActivity.status !== "Completed" && (
-            <button
-              className="button-primary activity-complete-button"
-              onClick={() => markCompleted(selectedActivity.id)}
-            >
-              <CheckCircle2 size={15} /> Mark as completed
-            </button>
-          )}
-        </section>
-      )}
-
-      {showForm && (
-        <div className="business-modal-backdrop">
-          <div className="business-modal">
-            <div className="panel-heading">
-              <div>
-                <span className="eyebrow">NEW ACTIVITY / DEMO</span>
-                <h2>Create activity</h2>
-              </div>
-
-              <button
-                type="button"
-                className="modal-close"
-                onClick={() => setShowForm(false)}
-              >
-                ×
-              </button>
-            </div>
-
-            <form onSubmit={saveActivity}>
-              <div className="business-form-grid">
-                <label>
-                  Activity type
-                  <select name="type" value={form.type} onChange={updateActivityForm}>
-                    <option>Task</option>
-                    <option>Call</option>
-                    <option>Meeting</option>
-                    <option>Note</option>
-                  </select>
-                </label>
-
-                <label>
-                  Activity title *
-                  <input
-                    name="title"
-                    value={form.title}
-                    onChange={updateActivityForm}
-                    placeholder="Call the business owner"
-                    required
-                  />
-                </label>
-
-                <label>
-                  Associated business
-                  <select
-                    name="companyId"
-                    value={form.companyId}
-                    onChange={updateActivityForm}
-                  >
-                    {prospects.map((company) => (
-                      <option key={company.id} value={company.id}>
-                        {company.name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
-                <label>
-                  Associated contact
-                  <select
-                    name="contactId"
-                    value={form.contactId}
-                    onChange={updateActivityForm}
-                  >
-                    <option value="">No contact selected</option>
-                    {demoContacts
-                      .filter((contact) => !form.companyId || contact.companyId === form.companyId)
-                      .map((contact) => (
-                        <option key={contact.id} value={contact.id}>
-                          {contact.firstName} {contact.lastName}
-                        </option>
-                      ))}
-                  </select>
-                </label>
-
-                <label>
-                  Assigned to
-                  <select name="owner" value={form.owner} onChange={updateActivityForm}>
-                    <option>Prasad</option>
-                    <option>Vedant</option>
-                    <option>Shivam</option>
-                    <option>Editor</option>
-                    <option>Cinematographer</option>
-                    <option>Social Media Manager</option>
-                  </select>
-                </label>
-
-                <label>
-                  Priority
-                  <select name="priority" value={form.priority} onChange={updateActivityForm}>
-                    <option>High</option>
-                    <option>Medium</option>
-                    <option>Low</option>
-                  </select>
-                </label>
-
-                <label>
-                  Due date
-                  <input
-                    type="date"
-                    name="dueDate"
-                    value={form.dueDate}
-                    onChange={updateActivityForm}
-                    required
-                  />
-                </label>
-
-                <label>
-                  Due time
-                  <input
-                    type="time"
-                    name="dueTime"
-                    value={form.dueTime}
-                    onChange={updateActivityForm}
-                  />
-                </label>
-
-                <label className="full-width-field">
-                  Notes / Description
-                  <textarea
-                    name="notes"
-                    value={form.notes}
-                    onChange={updateActivityForm}
-                    placeholder="Describe the next action or conversation..."
-                    rows={4}
-                  />
-                </label>
-              </div>
-
-              <div className="business-form-actions">
-                <button
-                  type="button"
-                  className="button-secondary"
-                  onClick={() => setShowForm(false)}
-                >
-                  Cancel
-                </button>
-
-                <button type="submit" className="button-primary">
-                  <Plus size={15} /> Save demo activity
-                </button>
-              </div>
-            </form>
-
-            <p className="small-disclaimer">
-              Temporary demonstration activity. HubSpot and Supabase are not connected.
-            </p>
-          </div>
+      {selectedActivity && <section className="panel activity-detail-panel">
+        <div className="panel-heading"><div><span className="eyebrow">ACTIVITY DETAIL / HUBSPOT</span><h2>{selectedActivity.title}</h2></div><span className={`status status-${getStatus(selectedActivity).toLowerCase().replaceAll(" ", "-")}`}>{getStatus(selectedActivity)}</span></div>
+        <div className="activity-detail-grid">
+          <div><span>PINBIRDS ACTIVITY ID</span><strong>{selectedActivity.pbId || "Not assigned"}</strong></div>
+          <div><span>HUBSPOT RECORD ID</span><strong>{selectedActivity.hubspotId}</strong></div>
+          <div><span>TYPE</span><strong>{selectedActivity.type}</strong></div>
+          <div><span>ASSOCIATED BUSINESS</span><strong>{selectedActivity.companyName}</strong></div>
+          <div><span>ASSOCIATED CONTACT</span><strong>{selectedActivity.contactName}</strong></div>
+          <div><span>ASSIGNED OWNER</span><strong>{selectedActivity.owner}</strong></div>
+          <div><span>DUE DATE & TIME</span><strong>{formatDate(selectedActivity.dueDate)} · {selectedActivity.dueTime || "--"}</strong></div>
+          <div><span>PRIORITY</span><strong>{selectedActivity.priority}</strong></div>
         </div>
-      )}
+        <div className="activity-notes"><span>DESCRIPTION / NOTES</span><p>{selectedActivity.notes || "No notes recorded."}</p></div>
+        {selectedActivity.status !== "Completed" && <button className="button-primary activity-complete-button" onClick={() => markCompleted(selectedActivity)} disabled={saving}><CheckCircle2 size={15} /> Mark as completed in HubSpot</button>}
+      </section>}
+
+      {showForm && <div className="business-modal-backdrop"><div className="business-modal">
+        <div className="panel-heading"><div><span className="eyebrow">NEW HUBSPOT TASK</span><h2>Create follow-up</h2></div><button type="button" className="modal-close" onClick={() => setShowForm(false)} disabled={saving}>×</button></div>
+        <form onSubmit={saveActivity}>
+          <div className="business-form-grid">
+            <label>Follow-up type<select name="type" value={form.type} onChange={updateActivityForm}><option>Task</option><option>Call reminder</option><option>Email reminder</option></select></label>
+            <label>Priority<select name="priority" value={form.priority} onChange={updateActivityForm}><option value="HIGH">High</option><option value="MEDIUM">Medium</option><option value="LOW">Low</option></select></label>
+            <label className="full-width-field">Subject *<input name="title" value={form.title} onChange={updateActivityForm} placeholder="Follow up with the business owner" required /></label>
+            <label>Associated business<select name="companyHubSpotId" value={form.companyHubSpotId} onChange={updateActivityForm}><option value="">No business selected</option>{companies.map((company) => <option key={company.hubspotId} value={company.hubspotId}>{company.name}</option>)}</select></label>
+            <label>Associated contact<select name="contactHubSpotId" value={form.contactHubSpotId} onChange={updateActivityForm}><option value="">No contact selected</option>{contacts.map((contact) => <option key={contact.hubspotId} value={contact.hubspotId}>{`${contact.firstName} ${contact.lastName}`.trim() || contact.email || contact.hubspotId}</option>)}</select></label>
+            <label>Due date *<input type="date" name="dueDate" value={form.dueDate} onChange={updateActivityForm} required /></label>
+            <label>Due time<input type="time" name="dueTime" value={form.dueTime} onChange={updateActivityForm} /></label>
+            <label className="full-width-field">Notes / Description<textarea name="notes" value={form.notes} onChange={updateActivityForm} placeholder="Describe the next action or conversation…" rows={4} /></label>
+          </div>
+          <div className="business-form-actions"><button type="button" className="button-secondary" onClick={() => setShowForm(false)} disabled={saving}>Cancel</button><button type="submit" className="button-primary" disabled={saving}>{saving ? "Saving…" : <><Plus size={15} /> Save in HubSpot</>}</button></div>
+        </form>
+        <p className="small-disclaimer">This creates a HubSpot task reminder. Call and email reminders are task types, not logged call or email conversations. Meeting records are a separate HubSpot engagement type.</p>
+      </div></div>}
     </div>
   );
 }
-
-
-const initialClients = [
-  {
-    id: "PB-CLI-DEMO-0001",
-    companyId: prospects[0].id,
-    status: "Active",
-    services: ["Social Media Management", "Reels Production"],
-    monthlyRetainer: 20000,
-    oneTimeFee: 10000,
-    contractStart: "2026-10-01",
-    contractEnd: "2027-03-31",
-    renewalDate: "2027-03-15",
-    paymentStatus: "Paid",
-    accountManager: "Vedant",
-    notes: "Monthly social media management and professional reels production.",
-  },
-  {
-    id: "PB-CLI-DEMO-0002",
-    companyId: prospects[2].id,
-    status: "Active",
-    services: ["AI Creative", "Performance Marketing"],
-    monthlyRetainer: 35000,
-    oneTimeFee: 15000,
-    contractStart: "2026-09-15",
-    contractEnd: "2027-03-14",
-    renewalDate: "2027-03-01",
-    paymentStatus: "Pending",
-    accountManager: "Shivam",
-    notes: "AI-assisted promotional campaigns and performance marketing.",
-  },
-  {
-    id: "PB-CLI-DEMO-0003",
-    companyId: prospects[1].id,
-    status: "Former",
-    services: ["Creative & Content"],
-    monthlyRetainer: 15000,
-    oneTimeFee: 5000,
-    contractStart: "2026-06-01",
-    contractEnd: "2026-09-01",
-    renewalDate: "",
-    paymentStatus: "Paid",
-    accountManager: "Vedant",
-    notes: "Previous promotional video production engagement.",
-  },
-];
 
 function ClientManagement() {
-  const [clients, setClients] = useState(initialClients);
+  const [companies, setCompanies] = useState([]);
+  const [clients, setClients] = useState([]);
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("All");
-  const [managerFilter, setManagerFilter] = useState("All");
-  const [selectedId, setSelectedId] = useState(initialClients[0].id);
-  const [showForm, setShowForm] = useState(false);
-
-  const emptyForm = {
-    companyId: prospects[0]?.id || "",
-    status: "Active",
-    services: "",
-    monthlyRetainer: "",
-    oneTimeFee: "",
-    contractStart: "",
-    contractEnd: "",
-    renewalDate: "",
-    paymentStatus: "Pending",
-    accountManager: "Vedant",
-    notes: "",
-  };
-
-  const [form, setForm] = useState(emptyForm);
-
-  const getCompany = (companyId) =>
-    prospects.find((item) => item.id === companyId);
-
-  const selectedClient =
-    clients.find((client) => client.id === selectedId) || clients[0];
-
-  const filteredClients = clients.filter((client) => {
-    const company = getCompany(client.companyId);
-
-    const searchText = [
-      company?.name || "",
-      client.id,
-      client.services.join(" "),
-      client.accountManager,
-    ].join(" ").toLowerCase();
-
-    return (
-      searchText.includes(search.toLowerCase()) &&
-      (statusFilter === "All" || client.status === statusFilter) &&
-      (managerFilter === "All" || client.accountManager === managerFilter)
-    );
-  });
-
-  const activeClients = clients.filter(
-    (client) => client.status === "Active"
-  );
-
-  const monthlyRevenue = activeClients.reduce(
-    (total, client) => total + Number(client.monthlyRetainer || 0),
-    0
-  );
-
-  const pendingPayments = clients.filter(
-    (client) => client.status === "Active" && client.paymentStatus === "Pending"
-  ).length;
-
-  const today = getActivityDateOffset(0);
-
-  const upcomingRenewals = activeClients.filter(
-    (client) =>
-      client.renewalDate &&
-      client.renewalDate >= today &&
-      client.renewalDate <= getActivityDateOffset(60)
-  ).length;
-
-  const formatCurrency = (amount) =>
-    new Intl.NumberFormat("en-IN", {
-      style: "currency",
-      currency: "INR",
-      maximumFractionDigits: 0,
-    }).format(Number(amount) || 0);
-
-  const formatDate = (date) => {
-    if (!date) return "Not scheduled";
-
-    return new Date(`${date}T00:00:00`).toLocaleDateString("en-IN", {
-      day: "2-digit",
-      month: "short",
-      year: "numeric",
-    });
-  };
-
-  function updateForm(event) {
-    const { name, value } = event.target;
-    setForm((previous) => ({ ...previous, [name]: value }));
-  }
-
-  function addClient(event) {
-    event.preventDefault();
-
-    if (!form.companyId) return;
-
-    const alreadyExists = clients.some(
-      (client) => client.companyId === form.companyId &&
-      client.status === "Active"
-    );
-
-    if (alreadyExists) {
-      alert("This company already has an active client record.");
-      return;
-    }
-
-    const newClient = {
-      ...form,
-      id: `PB-CLI-DEMO-${String(clients.length + 1).padStart(4, "0")}`,
-      services: form.services
-        .split(",")
-        .map((service) => service.trim())
-        .filter(Boolean),
-      monthlyRetainer: Number(form.monthlyRetainer) || 0,
-      oneTimeFee: Number(form.oneTimeFee) || 0,
-    };
-
-    setClients((previous) => [newClient, ...previous]);
-    setSelectedId(newClient.id);
-    setShowForm(false);
-    setForm(emptyForm);
-  }
-
-  function updateClient(clientId, field, value) {
-    setClients((previous) =>
-      previous.map((client) =>
-        client.id === clientId
-          ? { ...client, [field]: value }
-          : client
-      )
-    );
-  }
-
-  return (
-    <div className="page-content clients-page">
-      <div className="page-heading">
-        <div>
-          <div className="eyebrow">SECTION 10 / CLIENT OPERATIONS</div>
-          <h1>Client Management<span>.</span></h1>
-          <p>Manage retained clients, service agreements, payments and renewals.</p>
-        </div>
-
-        <button
-          className="button-primary"
-          onClick={() => setShowForm(true)}
-        >
-          <Plus size={16} /> Add client
-        </button>
-      </div>
-
-      <div className="client-summary">
-        <div className="business-summary-card">
-          <span>TOTAL CLIENTS</span>
-          <strong>{clients.length}</strong>
-        </div>
-
-        <div className="business-summary-card">
-          <span>ACTIVE CLIENTS</span>
-          <strong>{activeClients.length}</strong>
-        </div>
-
-        <div className="business-summary-card">
-          <span>MONTHLY RECURRING REVENUE</span>
-          <strong>{formatCurrency(monthlyRevenue)}</strong>
-        </div>
-
-        <div className="business-summary-card">
-          <span>PENDING PAYMENTS</span>
-          <strong>{pendingPayments}</strong>
-        </div>
-
-        <div className="business-summary-card">
-          <span>RENEWALS IN 60 DAYS</span>
-          <strong>{upcomingRenewals}</strong>
-        </div>
-      </div>
-
-      <section className="panel client-table-panel">
-        <div className="panel-heading">
-          <div>
-            <span className="eyebrow">CLIENT DATABASE</span>
-            <h2>Client register</h2>
-          </div>
-          <span className="panel-tag">DEMO RECORDS</span>
-        </div>
-
-        <div className="activities-toolbar">
-          <div className="business-search">
-            <Search size={16} />
-            <input
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-              placeholder="Search client or service..."
-            />
-          </div>
-
-          <select
-            value={statusFilter}
-            onChange={(event) => setStatusFilter(event.target.value)}
-          >
-            <option value="All">All statuses</option>
-            <option>Active</option>
-            <option>Paused</option>
-            <option>Former</option>
-          </select>
-
-          <select
-            value={managerFilter}
-            onChange={(event) => setManagerFilter(event.target.value)}
-          >
-            <option value="All">All account managers</option>
-            <option>Vedant</option>
-            <option>Shivam</option>
-            <option>Prasad</option>
-          </select>
-        </div>
-
-        <div className="business-result-count">
-          Showing {filteredClients.length} of {clients.length} clients
-          <span>DEMO DATA</span>
-        </div>
-
-        <div className="table-scroll">
-          <table className="client-table">
-            <thead>
-              <tr>
-                <th>CLIENT</th>
-                <th>STATUS</th>
-                <th>SERVICES</th>
-                <th>MONTHLY RETAINER</th>
-                <th>PAYMENT</th>
-                <th>ACCOUNT MANAGER</th>
-                <th>RENEWAL DATE</th>
-                <th>ACTION</th>
-              </tr>
-            </thead>
-
-            <tbody>
-              {filteredClients.map((client) => {
-                const company = getCompany(client.companyId);
-
-                return (
-                  <tr
-                    key={client.id}
-                    className={selectedId === client.id ? "selected-business-row" : ""}
-                  >
-                    <td>
-                      <button
-                        className="business-name-button"
-                        onClick={() => setSelectedId(client.id)}
-                      >
-                        <strong>{company?.name || "Unknown business"}</strong>
-                        <small>{client.id}</small>
-                      </button>
-                    </td>
-
-                    <td>
-                      <span className={`client-status status-${client.status.toLowerCase()}`}>
-                        {client.status}
-                      </span>
-                    </td>
-
-                    <td>
-                      {client.services.length} services
-                    </td>
-
-                    <td><strong>{formatCurrency(client.monthlyRetainer)}</strong></td>
-
-                    <td>
-                      <span className={`status status-${client.paymentStatus.toLowerCase()}`}>
-                        {client.paymentStatus}
-                      </span>
-                    </td>
-
-                    <td>{client.accountManager}</td>
-                    <td>{formatDate(client.renewalDate)}</td>
-
-                    <td>
-                      <button
-                        className="view-business-button"
-                        onClick={() => setSelectedId(client.id)}
-                      >
-                        View →
-                      </button>
-                    </td>
-                  </tr>
-                );
-              })}
-
-              {filteredClients.length === 0 && (
-                <tr>
-                  <td colSpan="8">
-                    <div className="empty-message">
-                      No clients match your search or filters.
-                    </div>
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-      </section>
-
-      {selectedClient && (
-        <section className="panel client-detail-panel">
-          <div className="panel-heading">
-            <div>
-              <span className="eyebrow">CLIENT PROFILE / DEMO</span>
-              <h2>{getCompany(selectedClient.companyId)?.name || "Unknown business"}</h2>
-            </div>
-
-            <span className={`client-status status-${selectedClient.status.toLowerCase()}`}>
-              {selectedClient.status}
-            </span>
-          </div>
-
-          <div className="client-detail-grid">
-            <div>
-              <span>CLIENT ID</span>
-              <strong>{selectedClient.id}</strong>
-            </div>
-            <div>
-              <span>MONTHLY RETAINER</span>
-              <strong>{formatCurrency(selectedClient.monthlyRetainer)}</strong>
-            </div>
-            <div>
-              <span>ONE-TIME FEE</span>
-              <strong>{formatCurrency(selectedClient.oneTimeFee)}</strong>
-            </div>
-            <div>
-              <span>PAYMENT STATUS</span>
-              <strong>{selectedClient.paymentStatus}</strong>
-            </div>
-            <div>
-              <span>CONTRACT START</span>
-              <strong>{formatDate(selectedClient.contractStart)}</strong>
-            </div>
-            <div>
-              <span>CONTRACT END</span>
-              <strong>{formatDate(selectedClient.contractEnd)}</strong>
-            </div>
-            <div>
-              <span>NEXT RENEWAL</span>
-              <strong>{formatDate(selectedClient.renewalDate)}</strong>
-            </div>
-            <div>
-              <span>ACCOUNT MANAGER</span>
-              <strong>{selectedClient.accountManager}</strong>
-            </div>
-          </div>
-
-          <div className="client-services">
-            <span>PURCHASED SERVICES</span>
-            <div className="service-tags">
-              {selectedClient.services.map((service) => (
-                <span key={service}>{service}</span>
-              ))}
-            </div>
-          </div>
-
-          <div className="client-edit-controls">
-            <label>
-              Client status
-              <select
-                value={selectedClient.status}
-                onChange={(event) =>
-                  updateClient(selectedClient.id, "status", event.target.value)
-                }
-              >
-                <option>Active</option>
-                <option>Paused</option>
-                <option>Former</option>
-              </select>
-            </label>
-
-            <label>
-              Payment status
-              <select
-                value={selectedClient.paymentStatus}
-                onChange={(event) =>
-                  updateClient(selectedClient.id, "paymentStatus", event.target.value)
-                }
-              >
-                <option>Paid</option>
-                <option>Pending</option>
-                <option>Overdue</option>
-                <option>Partially Paid</option>
-              </select>
-            </label>
-          </div>
-
-          <div className="client-notes">
-            <span>ACCOUNT NOTES</span>
-            <p>{selectedClient.notes || "No account notes recorded."}</p>
-          </div>
-        </section>
-      )}
-
-      {showForm && (
-        <div className="business-modal-backdrop">
-          <div className="business-modal">
-            <div className="panel-heading">
-              <div>
-                <span className="eyebrow">NEW CLIENT / DEMO</span>
-                <h2>Add a client</h2>
-              </div>
-
-              <button
-                type="button"
-                className="modal-close"
-                onClick={() => setShowForm(false)}
-              >
-                ×
-              </button>
-            </div>
-
-            <form onSubmit={addClient}>
-              <div className="business-form-grid">
-                <label>
-                  Associated business *
-                  <select
-                    name="companyId"
-                    value={form.companyId}
-                    onChange={updateForm}
-                    required
-                  >
-                    {prospects.map((company) => (
-                      <option key={company.id} value={company.id}>
-                        {company.name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
-                <label>
-                  Client status
-                  <select name="status" value={form.status} onChange={updateForm}>
-                    <option>Active</option>
-                    <option>Paused</option>
-                    <option>Former</option>
-                  </select>
-                </label>
-
-                <label>
-                  Services purchased
-                  <input
-                    name="services"
-                    value={form.services}
-                    onChange={updateForm}
-                    placeholder="Reels, Social Media Management"
-                  />
-                </label>
-
-                <label>
-                  Monthly retainer (INR)
-                  <input
-                    type="number"
-                    min="0"
-                    name="monthlyRetainer"
-                    value={form.monthlyRetainer}
-                    onChange={updateForm}
-                    placeholder="20000"
-                  />
-                </label>
-
-                <label>
-                  One-time fee (INR)
-                  <input
-                    type="number"
-                    min="0"
-                    name="oneTimeFee"
-                    value={form.oneTimeFee}
-                    onChange={updateForm}
-                    placeholder="10000"
-                  />
-                </label>
-
-                <label>
-                  Payment status
-                  <select
-                    name="paymentStatus"
-                    value={form.paymentStatus}
-                    onChange={updateForm}
-                  >
-                    <option>Paid</option>
-                    <option>Pending</option>
-                    <option>Overdue</option>
-                    <option>Partially Paid</option>
-                  </select>
-                </label>
-
-                <label>
-                  Contract start
-                  <input
-                    type="date"
-                    name="contractStart"
-                    value={form.contractStart}
-                    onChange={updateForm}
-                  />
-                </label>
-
-                <label>
-                  Contract end
-                  <input
-                    type="date"
-                    name="contractEnd"
-                    value={form.contractEnd}
-                    onChange={updateForm}
-                  />
-                </label>
-
-                <label>
-                  Renewal date
-                  <input
-                    type="date"
-                    name="renewalDate"
-                    value={form.renewalDate}
-                    onChange={updateForm}
-                  />
-                </label>
-
-                <label>
-                  Account manager
-                  <select
-                    name="accountManager"
-                    value={form.accountManager}
-                    onChange={updateForm}
-                  >
-                    <option>Vedant</option>
-                    <option>Shivam</option>
-                    <option>Prasad</option>
-                  </select>
-                </label>
-
-                <label className="full-width-field">
-                  Account notes
-                  <textarea
-                    name="notes"
-                    rows={3}
-                    value={form.notes}
-                    onChange={updateForm}
-                    placeholder="Contract scope, client requirements and important details..."
-                  />
-                </label>
-              </div>
-
-              <div className="business-form-actions">
-                <button
-                  type="button"
-                  className="button-secondary"
-                  onClick={() => setShowForm(false)}
-                >
-                  Cancel
-                </button>
-
-                <button type="submit" className="button-primary">
-                  <Plus size={15} /> Save demo client
-                </button>
-              </div>
-            </form>
-
-            <p className="small-disclaimer">
-              Temporary demonstration record. HubSpot and Supabase are not connected.
-            </p>
-          </div>
-        </div>
-      )}
-    </div>
-  );
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [message, setMessage] = useState("");
+  const [editing, setEditing] = useState(null);
+  const blank = { companyHubSpotId: "", status: "Onboarding", services: "", monthlyRetainer: "", oneTimeFee: "", contractStart: "", contractEnd: "", renewalDate: "", paymentStatus: "Not set", accountManager: "", notes: "" };
+  const [form, setForm] = useState(blank);
+  async function load() { setLoading(true); setError(""); try { const [companyResult, clientResult] = await Promise.all([syncHubSpotCompanies({ force: true }), callCommandCenter("clientList")]); setCompanies(companyResult.companies || []); setClients(clientResult.clients || []); } catch (err) { setError(err.message || "Could not load client register."); } finally { setLoading(false); } }
+  useEffect(() => { Promise.resolve().then(() => load()); }, []);
+  const filtered = clients.filter((client) => `${client.company_name} ${client.pb_id} ${client.account_manager || ""}`.toLowerCase().includes(search.toLowerCase()) && (statusFilter === "All" || client.status === statusFilter));
+  const active = clients.filter((client) => client.status === "Active");
+  const monthly = active.reduce((sum, client) => sum + Number(client.monthly_retainer || 0), 0);
+  function editClient(client = null) { setEditing(client); setForm(client ? { companyHubSpotId: client.hubspot_company_id, status: client.status, services: (client.services || []).join(", "), monthlyRetainer: client.monthly_retainer || "", oneTimeFee: client.one_time_fee || "", contractStart: client.contract_start || "", contractEnd: client.contract_end || "", renewalDate: client.renewal_date || "", paymentStatus: client.payment_status || "Not set", accountManager: client.account_manager || "", notes: client.notes || "" } : { ...blank }); }
+  async function save(event) { event.preventDefault(); setSaving(true); setError(""); setMessage(""); try { const company = companies.find((item) => item.hubspotId === form.companyHubSpotId); if (!company) throw new Error("Select a HubSpot company."); const payload = { ...form, companyHubSpotId: company.hubspotId, companyPbId: company.pbId, companyName: company.name, services: form.services.split(",").map((item) => item.trim()).filter(Boolean), monthlyRetainer: Number(form.monthlyRetainer) || 0, oneTimeFee: Number(form.oneTimeFee) || 0 }; await callCommandCenter("clientUpsert", payload); setMessage(`${company.name} client account saved.`); setEditing(null); setForm(blank); await load(); } catch (err) { setError(err.message || "Could not save client account."); } finally { setSaving(false); } }
+  return <div className="page-content clients-page"><div className="page-heading"><div><div className="eyebrow">SECTION 10 / ACCOUNT MANAGEMENT</div><h1>Client Management<span>.</span></h1><p>Manage active engagements, contracts, retainers and payment status.</p></div><div className="heading-actions"><button className="button-secondary" onClick={load} disabled={loading}>Refresh</button><button className="button-primary" onClick={() => editClient(null)}><Plus size={15}/> Add client</button></div></div>
+    {error && <div className="integration-alert" role="alert">{error}</div>}{message && <div className="integration-success" role="status">{message}</div>}
+    <div className="clients-summary"><div className="business-summary-card"><span>TOTAL CLIENT ACCOUNTS</span><strong>{clients.length}</strong></div><div className="business-summary-card"><span>ACTIVE CLIENTS</span><strong>{active.length}</strong></div><div className="business-summary-card"><span>MONTHLY RETAINERS</span><strong>{formatINR(monthly)}</strong></div><div className="business-summary-card"><span>PAYMENTS PENDING</span><strong>{clients.filter((client) => client.status === "Active" && ["Pending", "Overdue", "Part-paid"].includes(client.payment_status)).length}</strong></div></div>
+    <section className="panel"><div className="cc-toolbar"><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search client or account manager…"/><select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)}><option>All</option><option>Onboarding</option><option>Active</option><option>Paused</option><option>Completed</option><option>Former</option></select></div><div className="business-result-count">Showing {filtered.length} of {clients.length} client records<span>SUPABASE PERSISTED</span></div><div className="table-scroll"><table className="cc-table"><thead><tr><th>CLIENT / PINBIRDS ID</th><th>STATUS</th><th>SERVICES</th><th>MONTHLY RETAINER</th><th>PAYMENT</th><th>ACCOUNT MANAGER</th><th>RENEWAL</th><th>ACTION</th></tr></thead><tbody>{filtered.map((client) => <tr key={client.id}><td><strong>{client.company_name}</strong><small>{client.pb_id}</small></td><td>{client.status}</td><td>{(client.services || []).length}</td><td>{formatINR(client.monthly_retainer)}</td><td>{client.payment_status}</td><td>{client.account_manager || "Not assigned"}</td><td>{client.renewal_date || "—"}</td><td><button className="view-business-button" onClick={() => editClient(client)}>Edit</button></td></tr>)}{!loading && filtered.length === 0 && <tr><td colSpan="8"><div className="empty-message">No client accounts yet. Add a HubSpot company after signing a contract.</div></td></tr>}</tbody></table></div>{loading && <p className="empty-message">Loading client register…</p>}</section>
+    <p className="small-disclaimer">Client records are Pinbirds operational metadata stored in Supabase. They do not automatically convert every HubSpot company or deal into a client; mark a company as a client only after the engagement is confirmed.</p>
+    {editing !== null && <div className="business-modal-backdrop"><div className="business-modal"><div className="panel-heading"><div><span className="eyebrow">CLIENT ACCOUNT</span><h2>{editing ? `Edit ${editing.company_name}` : "Add client"}</h2></div><button className="modal-close" onClick={() => setEditing(null)}>×</button></div><form onSubmit={save}><div className="business-form-grid"><label className="full-width-field">HubSpot company<select value={form.companyHubSpotId} onChange={(event) => setForm({ ...form, companyHubSpotId: event.target.value })} required disabled={Boolean(editing)}><option value="">Select company</option>{companies.map((company) => <option key={company.hubspotId} value={company.hubspotId}>{company.name}</option>)}</select></label><label>Status<select value={form.status} onChange={(event) => setForm({ ...form, status: event.target.value })}>{["Onboarding", "Active", "Paused", "Completed", "Former"].map((v) => <option key={v}>{v}</option>)}</select></label><label>Payment status<select value={form.paymentStatus} onChange={(event) => setForm({ ...form, paymentStatus: event.target.value })}>{["Not set", "Pending", "Paid", "Overdue", "Part-paid"].map((v) => <option key={v}>{v}</option>)}</select></label><label>Monthly retainer (INR)<input type="number" min="0" value={form.monthlyRetainer} onChange={(event) => setForm({ ...form, monthlyRetainer: event.target.value })}/></label><label>One-time fee (INR)<input type="number" min="0" value={form.oneTimeFee} onChange={(event) => setForm({ ...form, oneTimeFee: event.target.value })}/></label><label>Contract start<input type="date" value={form.contractStart} onChange={(event) => setForm({ ...form, contractStart: event.target.value })}/></label><label>Contract end<input type="date" value={form.contractEnd} onChange={(event) => setForm({ ...form, contractEnd: event.target.value })}/></label><label>Renewal date<input type="date" value={form.renewalDate} onChange={(event) => setForm({ ...form, renewalDate: event.target.value })}/></label><label>Account manager<input value={form.accountManager} onChange={(event) => setForm({ ...form, accountManager: event.target.value })}/></label><label className="full-width-field">Services (comma separated)<input value={form.services} onChange={(event) => setForm({ ...form, services: event.target.value })} placeholder="Social Media Management, Reels Production"/></label><label className="full-width-field">Notes<textarea rows="3" value={form.notes} onChange={(event) => setForm({ ...form, notes: event.target.value })}/></label></div><div className="business-form-actions"><button type="button" className="button-secondary" onClick={() => setEditing(null)}>Cancel</button><button className="button-primary" type="submit" disabled={saving}>{saving ? "Saving…" : "Save client account"}</button></div></form></div></div>}
+  </div>;
 }
-
-
-const initialTeamMembers = [
-  {
-    id: "TEAM-DEMO-001",
-    name: "Vedant",
-    role: "Founder",
-    department: "Leadership",
-    accessRole: "Administrator",
-    status: "Active",
-    businesses: 28,
-    openDeals: 6,
-    tasksDue: 3,
-    tasksCompleted: 18,
-    responsibilities: [
-      "Business strategy",
-      "Creative direction",
-      "Client relationships",
-      "Agency operations",
-    ],
-    description: "Oversees agency strategy, creative direction and business development.",
-  },
-  {
-    id: "TEAM-DEMO-002",
-    name: "Shivam",
-    role: "Founder",
-    department: "Leadership",
-    accessRole: "Administrator",
-    status: "Active",
-    businesses: 24,
-    openDeals: 4,
-    tasksDue: 2,
-    tasksCompleted: 15,
-    responsibilities: [
-      "Business operations",
-      "Client relationships",
-      "Agency management",
-      "Strategic planning",
-    ],
-    description: "Oversees agency operations, coordination and strategic execution.",
-  },
-  {
-    id: "TEAM-DEMO-003",
-    name: "Prasad",
-    role: "Business Development",
-    department: "Sales",
-    accessRole: "Sales Member",
-    status: "Active",
-    businesses: 42,
-    openDeals: 8,
-    tasksDue: 7,
-    tasksCompleted: 32,
-    responsibilities: [
-      "Business prospecting",
-      "Cold calling",
-      "Lead qualification",
-      "Meeting scheduling",
-      "Sales follow-ups",
-    ],
-    description: "Manages prospect research, business outreach, lead qualification and sales follow-ups.",
-  },
-  {
-    id: "TEAM-DEMO-004",
-    name: "Editor",
-    role: "Video Editor",
-    department: "Production",
-    accessRole: "Production Member",
-    status: "Active",
-    businesses: 0,
-    openDeals: 0,
-    tasksDue: 5,
-    tasksCompleted: 21,
-    responsibilities: [
-      "Reels editing",
-      "Long-form editing",
-      "Promotional video editing",
-      "Content repurposing",
-    ],
-    description: "Responsible for video post-production and editing deliverables.",
-  },
-  {
-    id: "TEAM-DEMO-005",
-    name: "Cinematographer",
-    role: "Cinematographer",
-    department: "Production",
-    accessRole: "Production Member",
-    status: "Active",
-    businesses: 0,
-    openDeals: 0,
-    tasksDue: 3,
-    tasksCompleted: 14,
-    responsibilities: [
-      "Professional shoots",
-      "Camera operations",
-      "Lighting",
-      "Video production",
-    ],
-    description: "Handles visual production, filming, lighting and cinematography.",
-  },
-  {
-    id: "TEAM-DEMO-006",
-    name: "Social Media Manager",
-    role: "Social Media Manager",
-    department: "Marketing",
-    accessRole: "Marketing Member",
-    status: "Active",
-    businesses: 14,
-    openDeals: 0,
-    tasksDue: 4,
-    tasksCompleted: 19,
-    responsibilities: [
-      "Social media management",
-      "Content scheduling",
-      "Publishing",
-      "Community management",
-      "Performance reporting",
-    ],
-    description: "Manages client social media operations, publishing and reporting.",
-  },
-];
 
 function TeamManagement() {
-  const [members, setMembers] = useState(initialTeamMembers);
+  const [members, setMembers] = useState([]);
+  const [selectedId, setSelectedId] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [message, setMessage] = useState("");
   const [search, setSearch] = useState("");
-  const [departmentFilter, setDepartmentFilter] = useState("All");
-  const [statusFilter, setStatusFilter] = useState("All");
-  const [selectedId, setSelectedId] = useState(initialTeamMembers[0].id);
-  const [showForm, setShowForm] = useState(false);
-
-  const [form, setForm] = useState({
-    name: "",
-    role: "",
-    department: "Sales",
-    accessRole: "Sales Member",
-  });
-
-  const selectedMember =
-    members.find((member) => member.id === selectedId) || members[0];
-
-  const activeMembers = members.filter(
-    (member) => member.status === "Active"
-  );
-
-  const filteredMembers = members.filter((member) => {
-    const searchText = [
-      member.name,
-      member.role,
-      member.department,
-      member.accessRole,
-    ].join(" ").toLowerCase();
-
-    return (
-      searchText.includes(search.toLowerCase()) &&
-      (departmentFilter === "All" ||
-        member.department === departmentFilter) &&
-      (statusFilter === "All" || member.status === statusFilter)
-    );
-  });
-
-  const totalTasksDue = members.reduce(
-    (total, member) => total + member.tasksDue,
-    0
-  );
-
-  const totalCompleted = members.reduce(
-    (total, member) => total + member.tasksCompleted,
-    0
-  );
-
-  function updateForm(event) {
-    const { name, value } = event.target;
-
-    setForm((previous) => ({
-      ...previous,
-      [name]: value,
-    }));
-  }
-
-  function addMember(event) {
-    event.preventDefault();
-
-    if (!form.name.trim() || !form.role.trim()) return;
-
-    const newMember = {
-      ...form,
-      id: `TEAM-DEMO-${String(members.length + 1).padStart(3, "0")}`,
-      status: "Active",
-      businesses: 0,
-      openDeals: 0,
-      tasksDue: 0,
-      tasksCompleted: 0,
-      responsibilities: [],
-      description: "Responsibilities to be configured.",
-    };
-
-    setMembers((previous) => [...previous, newMember]);
-    setSelectedId(newMember.id);
-    setShowForm(false);
-
-    setForm({
-      name: "",
-      role: "",
-      department: "Sales",
-      accessRole: "Sales Member",
-    });
-  }
-
-  function updateMember(memberId, field, value) {
-    setMembers((previous) =>
-      previous.map((member) =>
-        member.id === memberId
-          ? { ...member, [field]: value }
-          : member
-      )
-    );
-  }
-
-  return (
-    <div className="page-content team-page">
-      <div className="page-heading">
-        <div>
-          <div className="eyebrow">SECTION 11 / ORGANIZATION MANAGEMENT</div>
-          <h1>Team Management<span>.</span></h1>
-          <p>Manage team responsibilities, assignments and performance.</p>
-        </div>
-
-        <button
-          className="button-primary"
-          onClick={() => setShowForm(true)}
-        >
-          <Plus size={16} /> Add team member
-        </button>
-      </div>
-
-      <div className="team-summary">
-        <div className="business-summary-card">
-          <span>TOTAL TEAM MEMBERS</span>
-          <strong>{members.length}</strong>
-        </div>
-
-        <div className="business-summary-card">
-          <span>ACTIVE MEMBERS</span>
-          <strong>{activeMembers.length}</strong>
-        </div>
-
-        <div className="business-summary-card">
-          <span>OPEN TASKS</span>
-          <strong>{totalTasksDue}</strong>
-        </div>
-
-        <div className="business-summary-card">
-          <span>COMPLETED TASKS</span>
-          <strong>{totalCompleted}</strong>
-        </div>
-      </div>
-
-      <section className="panel team-table-panel">
-        <div className="panel-heading">
-          <div>
-            <span className="eyebrow">PINBIRDS ORGANIZATION</span>
-            <h2>Team directory</h2>
-          </div>
-          <span className="panel-tag">DEMO RECORDS</span>
-        </div>
-
-        <div className="activities-toolbar">
-          <div className="business-search">
-            <Search size={16} />
-            <input
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-              placeholder="Search team members or roles..."
-            />
-          </div>
-
-          <select
-            value={departmentFilter}
-            onChange={(event) => setDepartmentFilter(event.target.value)}
-          >
-            <option value="All">All departments</option>
-            <option>Leadership</option>
-            <option>Sales</option>
-            <option>Production</option>
-            <option>Marketing</option>
-          </select>
-
-          <select
-            value={statusFilter}
-            onChange={(event) => setStatusFilter(event.target.value)}
-          >
-            <option value="All">All statuses</option>
-            <option>Active</option>
-            <option>Inactive</option>
-          </select>
-        </div>
-
-        <div className="business-result-count">
-          Showing {filteredMembers.length} of {members.length} team members
-          <span>DEMO DATA</span>
-        </div>
-
-        <div className="table-scroll">
-          <table className="team-table">
-            <thead>
-              <tr>
-                <th>TEAM MEMBER</th>
-                <th>DESIGNATION</th>
-                <th>DEPARTMENT</th>
-                <th>ACCESS ROLE</th>
-                <th>BUSINESSES</th>
-                <th>OPEN DEALS</th>
-                <th>TASKS DUE</th>
-                <th>STATUS</th>
-                <th>ACTION</th>
-              </tr>
-            </thead>
-
-            <tbody>
-              {filteredMembers.map((member) => (
-                <tr
-                  key={member.id}
-                  className={
-                    selectedId === member.id ? "selected-business-row" : ""
-                  }
-                >
-                  <td>
-                    <button
-                      className="business-name-button"
-                      onClick={() => setSelectedId(member.id)}
-                    >
-                      <strong>{member.name}</strong>
-                      <small>{member.id}</small>
-                    </button>
-                  </td>
-                  <td>{member.role}</td>
-                  <td>{member.department}</td>
-                  <td>{member.accessRole}</td>
-                  <td>{member.businesses}</td>
-                  <td>{member.openDeals}</td>
-                  <td>{member.tasksDue}</td>
-                  <td>
-                    <span className={`client-status status-${member.status.toLowerCase()}`}>
-                      {member.status}
-                    </span>
-                  </td>
-                  <td>
-                    <button
-                      className="view-business-button"
-                      onClick={() => setSelectedId(member.id)}
-                    >
-                      View →
-                    </button>
-                  </td>
-                </tr>
-              ))}
-
-              {filteredMembers.length === 0 && (
-                <tr>
-                  <td colSpan="9">
-                    <div className="empty-message">
-                      No team members match your search.
-                    </div>
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-      </section>
-
-      {selectedMember && (
-        <section className="panel team-profile-panel">
-          <div className="team-profile-heading">
-            <div className="team-avatar">
-              {selectedMember.name.charAt(0).toUpperCase()}
-            </div>
-
-            <div className="team-profile-identity">
-              <span className="eyebrow">TEAM MEMBER PROFILE / DEMO</span>
-              <h2>{selectedMember.name}</h2>
-              <p>{selectedMember.role} · {selectedMember.department}</p>
-            </div>
-
-            <span className={`client-status status-${selectedMember.status.toLowerCase()}`}>
-              {selectedMember.status}
-            </span>
-          </div>
-
-          <p className="team-description">{selectedMember.description}</p>
-
-          <div className="team-profile-metrics">
-            <div>
-              <span>ASSIGNED BUSINESSES</span>
-              <strong>{selectedMember.businesses}</strong>
-            </div>
-            <div>
-              <span>OPEN DEALS</span>
-              <strong>{selectedMember.openDeals}</strong>
-            </div>
-            <div>
-              <span>TASKS DUE</span>
-              <strong>{selectedMember.tasksDue}</strong>
-            </div>
-            <div>
-              <span>COMPLETED TASKS</span>
-              <strong>{selectedMember.tasksCompleted}</strong>
-            </div>
-          </div>
-
-          <div className="team-responsibilities">
-            <span>RESPONSIBILITIES</span>
-
-            <div className="service-tags">
-              {selectedMember.responsibilities.length > 0
-                ? selectedMember.responsibilities.map((responsibility) => (
-                    <span key={responsibility}>{responsibility}</span>
-                  ))
-                : <small>Responsibilities not configured.</small>}
-            </div>
-          </div>
-
-          <div className="team-edit-controls">
-            <label>
-              Application access role
-              <select
-                value={selectedMember.accessRole}
-                onChange={(event) =>
-                  updateMember(
-                    selectedMember.id,
-                    "accessRole",
-                    event.target.value
-                  )
-                }
-              >
-                <option>Administrator</option>
-                <option>Sales Member</option>
-                <option>Production Member</option>
-                <option>Marketing Member</option>
-                <option>Read Only</option>
-              </select>
-            </label>
-
-            <label>
-              Member status
-              <select
-                value={selectedMember.status}
-                onChange={(event) =>
-                  updateMember(
-                    selectedMember.id,
-                    "status",
-                    event.target.value
-                  )
-                }
-              >
-                <option>Active</option>
-                <option>Inactive</option>
-              </select>
-            </label>
-          </div>
-
-          <p className="small-disclaimer">
-            Access-role and status selections are demonstration controls.
-            Actual authentication and permissions will be implemented using Supabase.
-          </p>
-        </section>
-      )}
-
-      {showForm && (
-        <div className="business-modal-backdrop">
-          <div className="business-modal">
-            <div className="panel-heading">
-              <div>
-                <span className="eyebrow">NEW MEMBER / DEMO</span>
-                <h2>Add team member</h2>
-              </div>
-              <button
-                type="button"
-                className="modal-close"
-                onClick={() => setShowForm(false)}
-              >
-                ×
-              </button>
-            </div>
-
-            <form onSubmit={addMember}>
-              <div className="business-form-grid">
-                <label>
-                  Full name *
-                  <input
-                    name="name"
-                    value={form.name}
-                    onChange={updateForm}
-                    placeholder="Team member name"
-                    required
-                  />
-                </label>
-
-                <label>
-                  Designation *
-                  <input
-                    name="role"
-                    value={form.role}
-                    onChange={updateForm}
-                    placeholder="Graphic Designer"
-                    required
-                  />
-                </label>
-
-                <label>
-                  Department
-                  <select
-                    name="department"
-                    value={form.department}
-                    onChange={updateForm}
-                  >
-                    <option>Leadership</option>
-                    <option>Sales</option>
-                    <option>Production</option>
-                    <option>Marketing</option>
-                  </select>
-                </label>
-
-                <label>
-                  Application access role
-                  <select
-                    name="accessRole"
-                    value={form.accessRole}
-                    onChange={updateForm}
-                  >
-                    <option>Administrator</option>
-                    <option>Sales Member</option>
-                    <option>Production Member</option>
-                    <option>Marketing Member</option>
-                    <option>Read Only</option>
-                  </select>
-                </label>
-              </div>
-
-              <div className="business-form-actions">
-                <button
-                  type="button"
-                  className="button-secondary"
-                  onClick={() => setShowForm(false)}
-                >
-                  Cancel
-                </button>
-                <button type="submit" className="button-primary">
-                  <Plus size={15} /> Save demo member
-                </button>
-              </div>
-            </form>
-
-            <p className="small-disclaimer">
-              This adds a demonstration directory entry, not an authenticated login account.
-            </p>
-          </div>
-        </div>
-      )}
-    </div>
-  );
+  const [form, setForm] = useState({ name: "", designation: "", department: "", responsibilities: "" });
+  async function load() { setLoading(true); setError(""); try { const result = await callCommandCenter("teamList"); setMembers(result.members || []); const selected = (result.members || []).find((item) => item.userId === selectedId) || result.members?.[0]; setSelectedId(selected?.userId || ""); if (selected) setForm({ name: selected.name || "", designation: selected.designation === "Not set" ? "" : selected.designation || "", department: selected.department || "", responsibilities: (selected.responsibilities || []).join(", ") }); } catch (err) { setError(err.message || "Could not load team directory."); } finally { setLoading(false); } }
+  // Load authenticated team records once when the directory screen opens.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(() => { Promise.resolve().then(() => load()); }, []);
+  const filtered = members.filter((member) => `${member.name} ${member.email} ${member.department} ${member.accessRole}`.toLowerCase().includes(search.toLowerCase()));
+  const selected = members.find((member) => member.userId === selectedId) || null;
+  function choose(member) { setSelectedId(member.userId); setForm({ name: member.name || "", designation: member.designation === "Not set" ? "" : member.designation || "", department: member.department || "", responsibilities: (member.responsibilities || []).join(", ") }); setMessage(""); }
+  async function save(event) { event.preventDefault(); if (!selected) return; setSaving(true); setError(""); setMessage(""); try { await callCommandCenter("teamUpsert", { userId: selected.userId, name: form.name, designation: form.designation, department: form.department, responsibilities: form.responsibilities.split(",").map((item) => item.trim()).filter(Boolean) }); setMessage("Team directory details saved."); await load(); } catch (err) { setError(err.message || "Could not save team details."); } finally { setSaving(false); } }
+  const activeCount = members.filter((member) => member.active).length;
+  return <div className="page-content team-page"><div className="page-heading"><div><div className="eyebrow">SECTION 11 / ORGANIZATION MANAGEMENT</div><h1>Team Management<span>.</span></h1><p>Manage directory details for authenticated Pinbirds team members.</p></div><button className="button-secondary" onClick={load} disabled={loading}>Refresh directory</button></div>
+    {error && <div className="integration-alert" role="alert">{error}</div>}{message && <div className="integration-success" role="status">{message}</div>}<div className="team-summary"><div className="business-summary-card"><span>AUTHENTICATED MEMBERS</span><strong>{members.length}</strong></div><div className="business-summary-card"><span>ACTIVE MEMBERS</span><strong>{activeCount}</strong></div><div className="business-summary-card"><span>INACTIVE MEMBERS</span><strong>{members.length - activeCount}</strong></div></div>
+    <div className="cc-two-column"><section className="panel"><div className="panel-heading"><div><span className="eyebrow">SUPABASE AUTH</span><h2>Team directory</h2></div></div><div className="cc-toolbar"><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search team members…"/></div><div className="cc-member-list">{filtered.map((member) => <button key={member.userId} className={selectedId === member.userId ? "selected" : ""} onClick={() => choose(member)}><strong>{member.name}</strong><small>{member.email}</small><span>{member.accessRole} · {member.department} · {member.active ? "Active" : "Inactive"}</span></button>)}{!loading && filtered.length === 0 && <p className="empty-message">No authenticated team members found.</p>}</div></section>
+      <section className="panel"><div className="panel-heading"><div><span className="eyebrow">MEMBER PROFILE</span><h2>{selected?.name || "Select a team member"}</h2></div>{selected && <span className="panel-tag">{selected.accessRole}</span>}</div>{selected ? <><div className="cc-profile-meta"><div><span>EMAIL</span><strong>{selected.email || "Not available"}</strong></div><div><span>AUTH STATUS</span><strong>{selected.active ? "Active" : "Inactive"}</strong></div><div><span>USER ID</span><strong>{selected.userId}</strong></div></div><form onSubmit={save}><div className="business-form-grid"><label>Full name<input value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })}/></label><label>Designation<input value={form.designation} onChange={(event) => setForm({ ...form, designation: event.target.value })}/></label><label>Department<input value={form.department} onChange={(event) => setForm({ ...form, department: event.target.value })}/></label><label className="full-width-field">Responsibilities (comma separated)<textarea rows="3" value={form.responsibilities} onChange={(event) => setForm({ ...form, responsibilities: event.target.value })}/></label></div><div className="business-form-actions"><button className="button-primary" type="submit" disabled={saving}>{saving ? "Saving…" : "Save directory profile"}</button></div></form><p className="small-disclaimer">Account invitations, passwords, activation and access roles remain managed in Supabase Authentication and pb_team_members. This screen edits directory details only.</p></> : <p className="empty-message">{loading ? "Loading team…" : "No member selected."}</p>}</section></div>
+  </div>;
 }
-
 
 function Reports() {
+  const [data, setData] = useState({ companies: [], contacts: [], deals: [], activities: [], clients: [] });
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [errors, setErrors] = useState([]);
   const [activeReport, setActiveReport] = useState("Overview");
-  const [ownerFilter, setOwnerFilter] = useState("All");
-
-  const filteredDeals = initialDeals.filter(
-    (deal) => ownerFilter === "All" || deal.owner === ownerFilter
-  );
-
-  const filteredTeam = initialTeamMembers.filter(
-    (member) => ownerFilter === "All" || member.name === ownerFilter
-  );
-
-  const money = (amount) =>
-    new Intl.NumberFormat("en-IN", {
-      style: "currency",
-      currency: "INR",
-      maximumFractionDigits: 0,
-    }).format(amount || 0);
-
-  const totalPipeline = filteredDeals
-    .filter((deal) => !["Closed Won", "Closed Lost"].includes(deal.stage))
-    .reduce((sum, deal) => sum + deal.amount, 0);
-
-  const wonDeals = filteredDeals.filter(
-    (deal) => deal.stage === "Closed Won"
-  );
-
-  const lostDeals = filteredDeals.filter(
-    (deal) => deal.stage === "Closed Lost"
-  );
-
-  const industryRows = industryCatalog.map((industry) => ({
-    name: industry.name,
-    count: prospects.filter(
-      (business) => business.industry === industry.name
-    ).length,
-  }));
-
-  const serviceRows = serviceCatalog.map((category) => ({
-    name: category.name,
-    count: prospects.filter((business) =>
-      business.services.some((service) =>
-        category.groups.some((group) => group.items.includes(service))
-      )
-    ).length,
-  }));
-
-  const stageRows = dealStages.map((stage) => {
-    const stageDeals = filteredDeals.filter(
-      (deal) => deal.stage === stage
-    );
-
-    return {
-      name: stage,
-      count: stageDeals.length,
-      amount: stageDeals.reduce((sum, deal) => sum + deal.amount, 0),
-    };
-  });
-
-  const activeClients = initialClients.filter(
-    (client) => client.status === "Active"
-  );
-
-  const recurringRevenue = activeClients.reduce(
-    (sum, client) => sum + client.monthlyRetainer,
-    0
-  );
-
-  const completedTasks = filteredTeam.reduce(
-    (sum, member) => sum + member.tasksCompleted,
-    0
-  );
-
-  const exportCSV = () => {
-    let headers;
+  async function load(force = false) {
+    if (force) setRefreshing(true); else setLoading(true);
+    const results = await Promise.allSettled([syncHubSpotCompanies({ force }), syncHubSpotContacts({ force }), syncHubSpotDeals({ force }), syncHubSpotActivities({ force }), callCommandCenter("clientList")]);
+    const next = { companies: [], contacts: [], deals: [], activities: [], clients: [] }; const nextErrors = [];
+    const keys = ["companies", "contacts", "deals", "activities", "clients"];
+    results.forEach((result, index) => { if (result.status === "rejected") nextErrors.push(`${keys[index]}: ${result.reason?.message || "unavailable"}`); else { const value = result.value; next[keys[index]] = index === 4 ? (value.clients || []) : (value[keys[index]] || []); } });
+    setData(next); setErrors(nextErrors); setLoading(false); setRefreshing(false);
+  }
+  useEffect(() => { Promise.resolve().then(() => load()); }, []);
+  const openDeals = data.deals.filter((deal) => !deal.stageClosed && !["Closed Won", "Closed Lost"].includes(deal.stage));
+  const wonDeals = data.deals.filter((deal) => deal.stageClosed && /won/i.test(deal.stage));
+  const activeClients = data.clients.filter((client) => client.status === "Active");
+  const monthlyRetainers = activeClients.reduce((sum, client) => sum + Number(client.monthly_retainer || 0), 0);
+  const industryCounts = Object.entries(data.companies.reduce((acc, company) => { const key = company.industry || "Unassigned"; acc[key] = (acc[key] || 0) + 1; return acc; }, {})).sort((a, b) => b[1] - a[1]);
+  const stageCounts = Object.entries(data.deals.reduce((acc, deal) => { const key = deal.stage || "Unstaged"; acc[key] = (acc[key] || 0) + 1; return acc; }, {})).sort((a, b) => b[1] - a[1]);
+  function exportCSV() {
     let rows;
-
-    if (activeReport === "Sales") {
-      headers = ["Deal Name", "Stage", "Owner", "Amount", "Service"];
-      rows = filteredDeals.map((deal) => [
-        deal.name,
-        deal.stage,
-        deal.owner,
-        deal.amount,
-        deal.service,
-      ]);
-    } else if (activeReport === "Team") {
-      headers = ["Team Member", "Role", "Department", "Tasks Due", "Tasks Completed"];
-      rows = filteredTeam.map((member) => [
-        member.name,
-        member.role,
-        member.department,
-        member.tasksDue,
-        member.tasksCompleted,
-      ]);
-    } else if (activeReport === "Clients") {
-      headers = ["Client ID", "Status", "Monthly Retainer", "Payment Status", "Account Manager"];
-      rows = initialClients.map((client) => [
-        client.id,
-        client.status,
-        client.monthlyRetainer,
-        client.paymentStatus,
-        client.accountManager,
-      ]);
-    } else {
-      headers = ["Industry", "Business Count"];
-      rows = industryRows.map((item) => [item.name, item.count]);
-    }
-
-    const csv = [headers, ...rows]
-      .map((row) =>
-        row.map((value) => `"${String(value ?? "").replace(/"/g, '""')}"`).join(",")
-      )
-      .join("\n");
-
-    const blob = new Blob(["\uFEFF" + csv], {
-      type: "text/csv;charset=utf-8;",
-    });
-
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `pinbirds-${activeReport.toLowerCase()}-demo-report.csv`;
-    link.click();
-    URL.revokeObjectURL(url);
-  };
-
-  return (
-    <div className="page-content reports-page">
-      <div className="page-heading">
-        <div>
-          <div className="eyebrow">SECTION 12 / BUSINESS ANALYTICS</div>
-          <h1>Reports & Analytics<span>.</span></h1>
-          <p>Measure acquisition, sales, team activities and client revenue.</p>
-        </div>
-
-        <button className="button-primary" onClick={exportCSV}>
-          <ArrowUpRight size={15} /> Export CSV
-        </button>
-      </div>
-
-      <div className="reports-toolbar">
-        <div className="report-tabs">
-          {["Overview", "Sales", "Team", "Clients"].map((tab) => (
-            <button
-              key={tab}
-              className={activeReport === tab ? "report-tab-active" : ""}
-              onClick={() => setActiveReport(tab)}
-            >
-              {tab}
-            </button>
-          ))}
-        </div>
-
-        <select
-          value={ownerFilter}
-          onChange={(event) => setOwnerFilter(event.target.value)}
-        >
-          <option value="All">All team members</option>
-          <option>Vedant</option>
-          <option>Shivam</option>
-          <option>Prasad</option>
-        </select>
-      </div>
-
-      <div className="reports-notice">
-        <CircleAlert size={15} />
-        Demonstration analytics. Figures are based on fictional sample records, not live HubSpot data.
-      </div>
-
-      {activeReport === "Overview" && (
-        <>
-          <div className="report-kpi-grid">
-            <div className="report-kpi">
-              <span>DEMO BUSINESSES</span>
-              <strong>{prospects.length}</strong>
-              <small>Sample prospects</small>
-            </div>
-            <div className="report-kpi">
-              <span>OPEN DEAL VALUE</span>
-              <strong>{money(totalPipeline)}</strong>
-              <small>Active opportunities</small>
-            </div>
-            <div className="report-kpi">
-              <span>ACTIVE CLIENTS</span>
-              <strong>{activeClients.length}</strong>
-              <small>Sample client records</small>
-            </div>
-            <div className="report-kpi">
-              <span>MONTHLY RETAINERS</span>
-              <strong>{money(recurringRevenue)}</strong>
-              <small>Illustrative recurring revenue</small>
-            </div>
-          </div>
-
-          <div className="reports-grid">
-            <section className="panel report-panel">
-              <div className="panel-heading">
-                <div>
-                  <span className="eyebrow">MARKET DISTRIBUTION</span>
-                  <h2>Businesses by industry</h2>
-                </div>
-              </div>
-
-              <div className="report-bars">
-                {industryRows.map((item) => (
-                  <div className="report-bar-row" key={item.name}>
-                    <div className="report-bar-label">
-                      <span>{item.name}</span>
-                      <strong>{item.count}</strong>
-                    </div>
-                    <div className="report-bar-track">
-                      <div
-                        className="report-bar-fill"
-                        style={{
-                          width: `${(item.count / Math.max(...industryRows.map((row) => row.count), 1)) * 100}%`,
-                        }}
-                      />
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </section>
-
-            <section className="panel report-panel">
-              <div className="panel-heading">
-                <div>
-                  <span className="eyebrow">SERVICE INTEREST</span>
-                  <h2>Services by demand</h2>
-                </div>
-              </div>
-
-              <div className="report-bars">
-                {serviceRows.map((item) => (
-                  <div className="report-bar-row" key={item.name}>
-                    <div className="report-bar-label">
-                      <span>{item.name}</span>
-                      <strong>{item.count}</strong>
-                    </div>
-                    <div className="report-bar-track">
-                      <div
-                        className="report-bar-fill"
-                        style={{
-                          width: `${(item.count / Math.max(...serviceRows.map((row) => row.count), 1)) * 100}%`,
-                        }}
-                      />
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </section>
-          </div>
-
-          <section className="panel report-panel">
-            <div className="panel-heading">
-              <div>
-                <span className="eyebrow">SALES PIPELINE</span>
-                <h2>Opportunity distribution</h2>
-              </div>
-            </div>
-
-            <div className="report-stage-list">
-              {stageRows.map((item) => (
-                <div className="report-stage-row" key={item.name}>
-                  <span>{item.name}</span>
-                  <div className="report-stage-progress">
-                    <div
-                      style={{
-                        width: `${(item.count / Math.max(filteredDeals.length, 1)) * 100}%`,
-                      }}
-                    />
-                  </div>
-                  <strong>{item.count}</strong>
-                  <span className="report-stage-value">{money(item.amount)}</span>
-                </div>
-              ))}
-            </div>
-          </section>
-        </>
-      )}
-
-      {activeReport === "Sales" && (
-        <>
-          <div className="report-kpi-grid">
-            <div className="report-kpi">
-              <span>TOTAL DEALS</span>
-              <strong>{filteredDeals.length}</strong>
-              <small>Selected sales records</small>
-            </div>
-            <div className="report-kpi">
-              <span>OPEN PIPELINE</span>
-              <strong>{money(totalPipeline)}</strong>
-              <small>Excludes closed deals</small>
-            </div>
-            <div className="report-kpi">
-              <span>DEALS WON</span>
-              <strong>{wonDeals.length}</strong>
-              <small>Successful conversions</small>
-            </div>
-            <div className="report-kpi">
-              <span>DEALS LOST</span>
-              <strong>{lostDeals.length}</strong>
-              <small>Unsuccessful opportunities</small>
-            </div>
-          </div>
-
-          <section className="panel report-panel">
-            <div className="panel-heading">
-              <div>
-                <span className="eyebrow">SALES ANALYSIS</span>
-                <h2>Deals by stage</h2>
-              </div>
-            </div>
-
-            <div className="report-stage-list">
-              {stageRows.map((item) => (
-                <div className="report-stage-row" key={item.name}>
-                  <span>{item.name}</span>
-                  <div className="report-stage-progress">
-                    <div
-                      style={{
-                        width: `${(item.count / Math.max(filteredDeals.length, 1)) * 100}%`,
-                      }}
-                    />
-                  </div>
-                  <strong>{item.count}</strong>
-                  <span className="report-stage-value">{money(item.amount)}</span>
-                </div>
-              ))}
-            </div>
-          </section>
-
-          <section className="panel report-panel">
-            <div className="panel-heading">
-              <div>
-                <span className="eyebrow">OPPORTUNITY REGISTER</span>
-                <h2>Deal performance</h2>
-              </div>
-            </div>
-
-            <div className="table-scroll">
-              <table>
-                <thead>
-                  <tr>
-                    <th>DEAL</th>
-                    <th>OWNER</th>
-                    <th>SERVICE</th>
-                    <th>STAGE</th>
-                    <th>VALUE</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {filteredDeals.map((deal) => (
-                    <tr key={deal.id}>
-                      <td className="company-cell">{deal.name}</td>
-                      <td>{deal.owner}</td>
-                      <td>{deal.service}</td>
-                      <td>{deal.stage}</td>
-                      <td>{money(deal.amount)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </section>
-        </>
-      )}
-
-      {activeReport === "Team" && (
-        <>
-          <div className="report-kpi-grid">
-            <div className="report-kpi">
-              <span>TEAM MEMBERS</span>
-              <strong>{filteredTeam.length}</strong>
-              <small>Selected team members</small>
-            </div>
-            <div className="report-kpi">
-              <span>ASSIGNED BUSINESSES</span>
-              <strong>{filteredTeam.reduce((s, m) => s + m.businesses, 0)}</strong>
-              <small>Illustrative assignments</small>
-            </div>
-            <div className="report-kpi">
-              <span>TASKS COMPLETED</span>
-              <strong>{completedTasks}</strong>
-              <small>Demonstration task count</small>
-            </div>
-            <div className="report-kpi">
-              <span>TASKS DUE</span>
-              <strong>{filteredTeam.reduce((s, m) => s + m.tasksDue, 0)}</strong>
-              <small>Illustrative open tasks</small>
-            </div>
-          </div>
-
-          <section className="panel report-panel">
-            <div className="panel-heading">
-              <div>
-                <span className="eyebrow">TEAM PRODUCTIVITY</span>
-                <h2>Individual performance</h2>
-              </div>
-            </div>
-
-            <div className="table-scroll">
-              <table>
-                <thead>
-                  <tr>
-                    <th>TEAM MEMBER</th>
-                    <th>ROLE</th>
-                    <th>BUSINESSES</th>
-                    <th>OPEN DEALS</th>
-                    <th>TASKS COMPLETED</th>
-                    <th>TASKS DUE</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {filteredTeam.map((member) => (
-                    <tr key={member.id}>
-                      <td className="company-cell">{member.name}</td>
-                      <td>{member.role}</td>
-                      <td>{member.businesses}</td>
-                      <td>{member.openDeals}</td>
-                      <td>{member.tasksCompleted}</td>
-                      <td>{member.tasksDue}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </section>
-
-          <section className="panel report-panel">
-            <div className="panel-heading">
-              <div>
-                <span className="eyebrow">TASK COMPLETION</span>
-                <h2>Team activity distribution</h2>
-              </div>
-            </div>
-            <div className="report-bars">
-              {filteredTeam.map((member) => (
-                <div className="report-bar-row" key={member.id}>
-                  <div className="report-bar-label">
-                    <span>{member.name}</span>
-                    <strong>{member.tasksCompleted} completed</strong>
-                  </div>
-                  <div className="report-bar-track">
-                    <div
-                      className="report-bar-fill"
-                      style={{
-                        width: `${(member.tasksCompleted / Math.max(...filteredTeam.map((item) => item.tasksCompleted), 1)) * 100}%`,
-                      }}
-                    />
-                  </div>
-                </div>
-              ))}
-            </div>
-          </section>
-        </>
-      )}
-
-      {activeReport === "Clients" && (
-        <>
-          <div className="report-kpi-grid">
-            <div className="report-kpi">
-              <span>TOTAL CLIENTS</span>
-              <strong>{initialClients.length}</strong>
-              <small>Demonstration records</small>
-            </div>
-            <div className="report-kpi">
-              <span>ACTIVE CLIENTS</span>
-              <strong>{activeClients.length}</strong>
-              <small>Current engagements</small>
-            </div>
-            <div className="report-kpi">
-              <span>MONTHLY REVENUE</span>
-              <strong>{money(recurringRevenue)}</strong>
-              <small>Active monthly retainers</small>
-            </div>
-            <div className="report-kpi">
-              <span>WON DEAL REVENUE</span>
-              <strong>{money(wonDeals.reduce((sum, deal) => sum + deal.amount, 0))}</strong>
-              <small>Based on selected demo deals</small>
-            </div>
-          </div>
-
-          <section className="panel report-panel">
-            <div className="panel-heading">
-              <div>
-                <span className="eyebrow">CLIENT REGISTER</span>
-                <h2>Client revenue and status</h2>
-              </div>
-            </div>
-
-            <div className="table-scroll">
-              <table>
-                <thead>
-                  <tr>
-                    <th>CLIENT ID</th>
-                    <th>ACCOUNT MANAGER</th>
-                    <th>STATUS</th>
-                    <th>MONTHLY RETAINER</th>
-                    <th>PAYMENT STATUS</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {initialClients.map((client) => (
-                    <tr key={client.id}>
-                      <td className="company-cell">{client.id}</td>
-                      <td>{client.accountManager}</td>
-                      <td>{client.status}</td>
-                      <td>{money(client.monthlyRetainer)}</td>
-                      <td>{client.paymentStatus}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </section>
-        </>
-      )}
-
-      <p className="small-disclaimer">
-        Reports are based exclusively on local demonstration arrays. They are not live business,
-        sales, team or financial measurements.
-      </p>
-    </div>
-  );
+    if (activeReport === "Sales") rows = [["Deal", "HubSpot ID", "Pinbirds ID", "Company", "Stage", "Amount"], ...data.deals.map((d) => [d.name, d.hubspotId, d.pbId, d.companyName, d.stage, d.amount])];
+    else if (activeReport === "Clients") rows = [["Client", "Pinbirds ID", "Status", "Monthly Retainer", "Payment", "Manager"], ...data.clients.map((c) => [c.company_name, c.pb_id, c.status, c.monthly_retainer, c.payment_status, c.account_manager])];
+    else if (activeReport === "Activities") rows = [["Activity", "Pinbirds ID", "Company", "Contact", "Due Date", "Status"], ...data.activities.map((a) => [a.title, a.pbId, a.companyName, a.contactName, a.dueDate, a.status])];
+    else rows = [["Company", "Pinbirds ID", "Industry", "Priority", "Lead status"], ...data.companies.map((c) => [c.name, c.pbId, c.industry, c.priority, c.status])];
+    const csv = rows.map((row) => row.map((value) => `"${String(value ?? "").replace(/"/g, '""')}"`).join(",")).join("\n");
+    const url = URL.createObjectURL(new Blob(["\uFEFF" + csv], { type: "text/csv;charset=utf-8;" })); const link = document.createElement("a"); link.href = url; link.download = `pinbirds-${activeReport.toLowerCase()}-report.csv`; link.click(); URL.revokeObjectURL(url);
+  }
+  const tabs = ["Overview", "Sales", "Clients", "Activities"];
+  return <div className="page-content reports-page"><div className="page-heading"><div><div className="eyebrow">SECTION 12 / BUSINESS ANALYTICS</div><h1>Reports & Analytics<span>.</span></h1><p>Analytics calculated from live HubSpot CRM and Pinbirds client records.</p></div><div className="heading-actions"><button className="button-secondary" onClick={() => load(true)} disabled={loading || refreshing}>{refreshing ? "Refreshing…" : "Refresh reports"}</button><button className="button-primary" onClick={exportCSV}>Export CSV</button></div></div>
+    {errors.length > 0 && <div className="integration-alert" role="alert">Some report sources could not load: {errors.join(" · ")}</div>}<div className="report-tabs">{tabs.map((tab) => <button key={tab} className={activeReport === tab ? "report-tab-active" : ""} onClick={() => setActiveReport(tab)}>{tab}</button>)}</div>
+    {activeReport === "Overview" && <><div className="report-kpi-grid"><div className="report-kpi"><span>BUSINESSES</span><strong>{loading ? "—" : data.companies.length}</strong><small>HubSpot companies</small></div><div className="report-kpi"><span>CONTACTS</span><strong>{loading ? "—" : data.contacts.length}</strong><small>HubSpot contacts</small></div><div className="report-kpi"><span>OPEN PIPELINE</span><strong>{loading ? "—" : formatINR(openDeals.reduce((sum, deal) => sum + Number(deal.amount || 0), 0))}</strong><small>{openDeals.length} open deals</small></div><div className="report-kpi"><span>ACTIVE RETAINERS</span><strong>{loading ? "—" : formatINR(monthlyRetainers)}</strong><small>{activeClients.length} active client accounts</small></div></div><div className="reports-grid"><section className="panel report-panel"><div className="panel-heading"><div><span className="eyebrow">MARKET DISTRIBUTION</span><h2>Companies by industry</h2></div></div><div className="report-bars">{industryCounts.map(([name, count]) => <div className="report-bar-row" key={name}><div className="report-bar-label"><span>{name}</span><strong>{count}</strong></div><div className="report-bar-track"><div className="report-bar-fill" style={{ width: `${count / Math.max(data.companies.length, 1) * 100}%` }}/></div></div>)}</div>{industryCounts.length === 0 && <p className="empty-message">No company data.</p>}</section><section className="panel report-panel"><div className="panel-heading"><div><span className="eyebrow">SALES PIPELINE</span><h2>Deals by stage</h2></div></div><div className="report-bars">{stageCounts.map(([name, count]) => <div className="report-bar-row" key={name}><div className="report-bar-label"><span>{name}</span><strong>{count}</strong></div><div className="report-bar-track"><div className="report-bar-fill" style={{ width: `${count / Math.max(data.deals.length, 1) * 100}%` }}/></div></div>)}</div>{stageCounts.length === 0 && <p className="empty-message">No deal data.</p>}</section></div></>}
+    {activeReport === "Sales" && <section className="panel"><div className="panel-heading"><div><span className="eyebrow">HUBSPOT DEALS</span><h2>{data.deals.length} deals · {wonDeals.length} won</h2></div></div><div className="table-scroll"><table className="cc-table"><thead><tr><th>DEAL</th><th>PINBIRDS ID</th><th>COMPANY</th><th>STAGE</th><th>AMOUNT</th></tr></thead><tbody>{data.deals.map((d) => <tr key={d.hubspotId}><td>{d.name}</td><td>{d.pbId}</td><td>{d.companyName}</td><td>{d.stage}</td><td>{formatINR(d.amount)}</td></tr>)}</tbody></table></div></section>}
+    {activeReport === "Clients" && <section className="panel"><div className="panel-heading"><div><span className="eyebrow">PINBIRDS CLIENT REGISTER</span><h2>{data.clients.length} client accounts</h2></div></div><div className="table-scroll"><table className="cc-table"><thead><tr><th>CLIENT</th><th>PINBIRDS ID</th><th>STATUS</th><th>MONTHLY RETAINER</th><th>PAYMENT</th></tr></thead><tbody>{data.clients.map((c) => <tr key={c.id}><td>{c.company_name}</td><td>{c.pb_id}</td><td>{c.status}</td><td>{formatINR(c.monthly_retainer)}</td><td>{c.payment_status}</td></tr>)}</tbody></table></div></section>}
+    {activeReport === "Activities" && <section className="panel"><div className="panel-heading"><div><span className="eyebrow">HUBSPOT TASKS</span><h2>{data.activities.length} follow-ups</h2></div></div><div className="table-scroll"><table className="cc-table"><thead><tr><th>ACTIVITY</th><th>PINBIRDS ID</th><th>COMPANY</th><th>DUE</th><th>STATUS</th></tr></thead><tbody>{data.activities.map((a) => <tr key={a.hubspotId}><td>{a.title}</td><td>{a.pbId}</td><td>{a.companyName}</td><td>{a.dueDate}</td><td>{a.status}</td></tr>)}</tbody></table></div></section>}
+    <p className="small-disclaimer">Reports show records the connected APIs return. Revenue is calculated only from client retainers you enter; HubSpot deal values are shown separately. Unavailable integrations are not estimated or fabricated.</p>
+  </div>;
 }
-
 
 function SettingsPage() {
   const [activeTab, setActiveTab] = useState("General");
@@ -5517,9 +2079,9 @@ function SettingsPage() {
   const integrations = [
     {
       name: "HubSpot CRM",
-      description: "Company records and Pinbirds ID registry are connected. Contacts and deals are not enabled yet.",
-      phase: "Phase 1",
-      status: "Companies connected",
+      description: "Companies, contacts, deals and the Pinbirds ID registry are connected to HubSpot.",
+      phase: "Active",
+      status: "CRM connected",
     },
     {
       name: "Supabase",
@@ -5924,7 +2486,7 @@ function SettingsPage() {
       </div>
 
       <p className="small-disclaimer">
-        Workspace preferences and notification switches are currently local to this browser session. Supabase authentication and the HubSpot Companies integration are active; the remaining integrations are not connected.
+        Workspace preferences and notification switches are currently local to this browser session. Authentication, HubSpot CRM and Pinbirds operational data use Supabase and HubSpot. Meta social discovery requires Meta developer credentials.
       </p>
     </div>
   );
@@ -6004,8 +2566,8 @@ function App() {
         </header>
 
         <div className="demo-banner integration-banner">
-          PARTIAL INTEGRATION
-          <span>Businesses are loaded from HubSpot. Contacts, deals, activities, Google Maps and social APIs are not connected yet; those sections remain demonstration modules.</span>
+          LIVE CRM / INTEGRATED WORKSPACE
+          <span>Companies, Contacts, Deals and Tasks sync with HubSpot. Client operations and team directory data persist in Supabase. Instagram public-profile sync requires Meta app credentials; private client insights require client authorization.</span>
         </div>
 
         {activePage === "Dashboard" ? (
