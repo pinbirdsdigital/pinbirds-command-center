@@ -414,6 +414,151 @@ export default {
         return jsonResponse({ success: true, action, profile: data }, 201);
       }
 
+      if (action === "socialSyncYouTube") {
+        const apiKey = Deno.env.get("YOUTUBE_API_KEY");
+        if (!apiKey) return jsonResponse({ success: false, code: "YOUTUBE_NOT_CONFIGURED", error: "YouTube public metrics are not configured. Add YOUTUBE_API_KEY to Supabase Edge Function Secrets after enabling YouTube Data API v3 in Google Cloud." }, 400);
+        const profileId = String(body?.profileId || "");
+        if (!profileId) return jsonResponse({ success: false, error: "Social profile ID is required." }, 400);
+        const { data: profile, error: profileError } = await ctx.supabaseAdmin.from("pb_social_accounts").select("*").eq("id", profileId).maybeSingle();
+        if (profileError || !profile || profile.platform !== "YouTube") return jsonResponse({ success: false, error: "YouTube profile was not found." }, 404);
+
+        const rawInput = String(profile.profile_url || profile.username || "").trim();
+        let channelId = "";
+        let legacyUsername = "";
+        let handle = String(profile.username || "").trim().replace(/^@+/, "");
+        try {
+          const parsed = new URL(rawInput.startsWith("http") ? rawInput : `https://www.youtube.com/${rawInput.replace(/^\/+/, "")}`);
+          const parts = parsed.pathname.split("/").filter(Boolean);
+          const channelIndex = parts.indexOf("channel");
+          const userIndex = parts.indexOf("user");
+          if (channelIndex >= 0 && parts[channelIndex + 1]) channelId = parts[channelIndex + 1];
+          else if (userIndex >= 0 && parts[userIndex + 1]) legacyUsername = parts[userIndex + 1];
+          else {
+            const handlePart = parts.find((part) => part.startsWith("@"));
+            if (handlePart) handle = handlePart.slice(1);
+          }
+        } catch (_) { /* Use the saved username as a handle. */ }
+        if (!channelId && !legacyUsername && /^UC[A-Za-z0-9_-]{20,}$/.test(handle)) channelId = handle;
+        if (!channelId && !legacyUsername && !handle) return jsonResponse({ success: false, error: "Enter a YouTube channel handle, channel ID or channel URL." }, 400);
+
+        const youtubeUrl = new URL("https://www.googleapis.com/youtube/v3/channels");
+        youtubeUrl.searchParams.set("part", "snippet,statistics");
+        youtubeUrl.searchParams.set("key", apiKey);
+        if (channelId) youtubeUrl.searchParams.set("id", channelId);
+        else if (legacyUsername) youtubeUrl.searchParams.set("forUsername", legacyUsername);
+        else youtubeUrl.searchParams.set("forHandle", handle);
+        const youtubeResponse = await fetch(youtubeUrl.toString());
+        const youtubeRaw = await youtubeResponse.text();
+        let youtubePayload: any = {};
+        try { youtubePayload = youtubeRaw ? JSON.parse(youtubeRaw) : {}; } catch { youtubePayload = { error: { message: youtubeRaw } }; }
+        if (!youtubeResponse.ok || youtubePayload?.error) {
+          const detail = youtubePayload?.error?.message || `YouTube API returned ${youtubeResponse.status}.`;
+          throw new Error(`YouTube channel lookup failed: ${detail}`);
+        }
+        const channel = youtubePayload?.items?.[0];
+        if (!channel) throw new Error("YouTube did not return a matching public channel. Check the saved handle or URL.");
+        const stats = channel.statistics || {};
+        const asCount = (value: any) => {
+          const parsed = Number(value);
+          return value === undefined || value === null || !Number.isFinite(parsed) ? null : Math.round(parsed);
+        };
+        const subscribers = stats.hiddenSubscriberCount ? null : asCount(stats.subscriberCount);
+        const totalViews = asCount(stats.viewCount);
+        const videoCount = asCount(stats.videoCount);
+        const syncedAt = new Date().toISOString();
+        const patch = {
+          youtube_channel_id: String(channel.id),
+          followers_count: subscribers,
+          following_count: null,
+          media_count: videoCount,
+          total_views: totalViews,
+          source: "youtube_data_api",
+          sync_status: "connected",
+          sync_error: null,
+          last_synced_at: syncedAt,
+          platform_data_updated_at: syncedAt,
+        };
+        const { data: saved, error: saveError } = await ctx.supabaseAdmin.from("pb_social_accounts").update(patch).eq("id", profileId).select("*").single();
+        if (saveError) throw new Error(`Could not save YouTube metrics: ${saveError.message}`);
+        const { error: snapshotError } = await ctx.supabaseAdmin.from("pb_social_metric_snapshots").insert({ social_account_id: profileId, followers_count: subscribers, media_count: videoCount, total_views: totalViews, captured_at: syncedAt });
+        if (snapshotError) console.error("Could not save YouTube metric history:", snapshotError.message);
+        return jsonResponse({ success: true, action, profile: saved, channel: { id: channel.id, title: channel.snippet?.title || "", subscribers, totalViews, videoCount } });
+      }
+
+      if (action === "socialSyncFacebook") {
+        const accessToken = Deno.env.get("META_PAGE_ACCESS_TOKEN") || Deno.env.get("META_IG_ACCESS_TOKEN");
+        if (!accessToken) return jsonResponse({ success: false, code: "META_PAGE_NOT_CONFIGURED", error: "Facebook Page metrics are not configured. Add a valid META_PAGE_ACCESS_TOKEN to Supabase Edge Function Secrets, or use an existing Meta token with the required Page permissions." }, 400);
+        const profileId = String(body?.profileId || "");
+        if (!profileId) return jsonResponse({ success: false, error: "Social profile ID is required." }, 400);
+        const { data: profile, error: profileError } = await ctx.supabaseAdmin.from("pb_social_accounts").select("*").eq("id", profileId).maybeSingle();
+        if (profileError || !profile || profile.platform !== "Facebook") return jsonResponse({ success: false, error: "Facebook profile was not found." }, 404);
+
+        let pageIdentifier = String(profile.username || "").trim().replace(/^@+/, "");
+        const rawUrl = String(profile.profile_url || body?.profileUrl || "").trim();
+        try {
+          if (rawUrl) {
+            const parsed = new URL(rawUrl);
+            const profileIdFromUrl = parsed.searchParams.get("id");
+            const parts = parsed.pathname.split("/").filter(Boolean);
+            if (profileIdFromUrl) pageIdentifier = profileIdFromUrl;
+            else if (parts.length) pageIdentifier = parts[parts.length - 1].replace(/^@+/, "");
+          }
+        } catch (_) { /* Use the saved username as the Page identifier. */ }
+        if (!pageIdentifier) return jsonResponse({ success: false, error: "Enter a Facebook Page username, Page ID or full Page URL." }, 400);
+
+        const apiVersion = Deno.env.get("META_GRAPH_API_VERSION") || "v27.0";
+        const pageUrl = new URL(`https://graph.facebook.com/${apiVersion}/${encodeURIComponent(pageIdentifier)}`);
+        pageUrl.searchParams.set("fields", "id,name,fan_count,link");
+        pageUrl.searchParams.set("access_token", accessToken);
+        const pageResponse = await fetch(pageUrl.toString());
+        const pageRaw = await pageResponse.text();
+        let pagePayload: any = {};
+        try { pagePayload = pageRaw ? JSON.parse(pageRaw) : {}; } catch { pagePayload = { error: { message: pageRaw } }; }
+        if (!pageResponse.ok || pagePayload?.error) {
+          const detail = pagePayload?.error?.message || `Meta Graph API returned ${pageResponse.status}.`;
+          throw new Error(`Facebook Page lookup failed: ${detail}`);
+        }
+        const asCount = (value: any) => {
+          const parsed = Number(value);
+          return value === undefined || value === null || !Number.isFinite(parsed) ? null : Math.round(parsed);
+        };
+
+        // Prefer the Page Insights follower metric when the token can read it.
+        // Fall back to fan_count; on New Page Experience Pages this field maps to followers.
+        let pageFollowers: number | null = null;
+        try {
+          const insightsUrl = new URL(`https://graph.facebook.com/${apiVersion}/${encodeURIComponent(String(pagePayload.id))}/insights`);
+          insightsUrl.searchParams.set("metric", "page_follows");
+          insightsUrl.searchParams.set("period", "day");
+          insightsUrl.searchParams.set("access_token", accessToken);
+          const insightsResponse = await fetch(insightsUrl.toString());
+          const insightsRaw = await insightsResponse.text();
+          const insightsPayload = insightsRaw ? JSON.parse(insightsRaw) : {};
+          if (insightsResponse.ok && !insightsPayload?.error) {
+            const followerMetric = (insightsPayload.data || []).find((item: any) => item.name === "page_follows");
+            const values = followerMetric?.values || [];
+            if (values.length) pageFollowers = asCount(values[values.length - 1]?.value);
+          }
+        } catch (insightsError) {
+          console.warn("Facebook Page Insights follower metric unavailable; using Page fan_count:", insightsError);
+        }
+        if (pageFollowers === null) pageFollowers = asCount(pagePayload.fan_count);
+        const syncedAt = new Date().toISOString();
+        const patch = {
+          followers_count: pageFollowers,
+          source: "meta_page_graph_api",
+          sync_status: pageFollowers === null ? "partial" : "connected",
+          sync_error: pageFollowers === null ? "The Page resolved, but Meta did not return follower data. Check Page permissions and public metadata access." : null,
+          last_synced_at: syncedAt,
+          platform_data_updated_at: syncedAt,
+        };
+        const { data: saved, error: saveError } = await ctx.supabaseAdmin.from("pb_social_accounts").update(patch).eq("id", profileId).select("*").single();
+        if (saveError) throw new Error(`Could not save Facebook metrics: ${saveError.message}`);
+        const { error: snapshotError } = await ctx.supabaseAdmin.from("pb_social_metric_snapshots").insert({ social_account_id: profileId, followers_count: pageFollowers, captured_at: syncedAt });
+        if (snapshotError) console.error("Could not save Facebook metric history:", snapshotError.message);
+        return jsonResponse({ success: true, action, profile: saved, page: { id: pagePayload.id, name: pagePayload.name || "", followers: pageFollowers, fanCountFallback: pageFollowers !== null && pageFollowers === asCount(pagePayload.fan_count) } });
+      }
+
       if (action === "socialDelete") {
         const profileId = String(body?.profileId || "");
         if (!profileId) return jsonResponse({ success: false, error: "Profile ID is required." }, 400);

@@ -1202,25 +1202,38 @@ function SocialIntelligence() {
   }
   useEffect(() => { Promise.resolve().then(() => load()); }, []);
   const visible = profiles.filter((profile) => `${profile.company_name} ${profile.username} ${profile.platform}`.toLowerCase().includes(search.toLowerCase()) && (platform === "All" || profile.platform === platform));
+
   async function saveProfile(event) {
     event.preventDefault(); setSaving(true); setError(""); setMessage("");
     try {
       const company = companies.find((item) => item.hubspotId === form.companyHubSpotId);
       if (!company) throw new Error("Select a HubSpot company.");
       await callCommandCenter("socialUpsert", { ...form, companyName: company.name, companyPbId: company.pbId });
-      setMessage("Social profile saved to Supabase."); setShowForm(false); setForm({ companyHubSpotId: company.hubspotId, platform: "Instagram", username: "", profileUrl: "" });
+      setMessage("Social profile saved to Supabase."); setShowForm(false);
+      setForm({ companyHubSpotId: company.hubspotId, platform: "Instagram", username: "", profileUrl: "" });
       await load();
     } catch (err) { setError(err.message || "Could not save profile."); }
     finally { setSaving(false); }
   }
-  async function syncInstagram(profile) {
+
+  async function syncProfile(profile) {
+    const actionByPlatform = {
+      Instagram: "socialSyncInstagram",
+      Facebook: "socialSyncFacebook",
+      YouTube: "socialSyncYouTube",
+    };
+    const action = actionByPlatform[profile.platform];
+    if (!action) return;
     setSaving(true); setError(""); setMessage("");
     try {
-      await callCommandCenter("socialSyncInstagram", { profileId: profile.id, username: profile.username });
-      setMessage(`Instagram metrics refreshed for @${profile.username}.`); await load();
-    } catch (err) { setError(err.message || "Instagram sync failed."); }
+      await callCommandCenter(action, { profileId: profile.id, username: profile.username, profileUrl: profile.profile_url });
+      const label = profile.platform === "YouTube" ? "YouTube channel metrics" : `${profile.platform} metrics`;
+      setMessage(`${label} refreshed for @${profile.username}.`);
+      await load();
+    } catch (err) { setError(err.message || `${profile.platform} sync failed.`); }
     finally { setSaving(false); }
   }
+
   async function deleteProfile(profile) {
     if (!window.confirm(`Remove @${profile.username} from Social Intelligence?`)) return;
     setSaving(true); setError("");
@@ -1229,12 +1242,40 @@ function SocialIntelligence() {
     finally { setSaving(false); }
   }
 
-  return <div className="page-content social-page"><div className="page-heading"><div><div className="eyebrow">SECTION 05 / DIGITAL RESEARCH</div><h1>Social Intelligence<span>.</span></h1><p>Persistent social profiles, public metrics and client performance snapshots.</p></div><div className="heading-actions"><button className="button-secondary" onClick={() => load()} disabled={loading || saving}>Refresh</button><button className="button-primary" onClick={() => setShowForm(true)}> <Plus size={15}/> Add profile</button></div></div>
-    <div className="social-summary"><div className="business-summary-card"><span>TOTAL PROFILES</span><strong>{profiles.length}</strong></div><div className="business-summary-card"><span>INSTAGRAM</span><strong>{profiles.filter((item) => item.platform === "Instagram").length}</strong></div><div className="business-summary-card"><span>META-SYNCED</span><strong>{profiles.filter((item) => item.source === "meta_business_discovery").length}</strong></div><div className="business-summary-card"><span>LAST REFRESHED</span><strong>{profiles.filter((item) => item.last_synced_at).length}</strong></div></div>
-    {error && <div className="integration-alert" role="alert">{error}</div>}{message && <div className="integration-success" role="status">{message}</div>}
-    <section className="panel"><div className="cc-toolbar"><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search company or username…"/><select value={platform} onChange={(event) => setPlatform(event.target.value)}><option>All</option><option>Instagram</option><option>Facebook</option><option>YouTube</option><option>LinkedIn</option></select></div><div className="business-result-count">Showing {visible.length} of {profiles.length} saved social profiles <span>SUPABASE RECORDS</span></div><div className="table-scroll"><table className="cc-table"><thead><tr><th>BUSINESS</th><th>PLATFORM / USERNAME</th><th>FOLLOWERS</th><th>FOLLOWING</th><th>POSTS</th><th>ENGAGEMENT</th><th>SYNC STATUS</th><th>ACTION</th></tr></thead><tbody>{visible.map((profile) => <tr key={profile.id}><td><strong>{profile.company_name}</strong><small>{profile.company_pb_id || profile.company_hubspot_id}</small></td><td>{profile.platform}<small>@{profile.username}</small></td><td>{profile.followers_count == null ? "Not available" : Number(profile.followers_count).toLocaleString("en-IN")}</td><td>{profile.following_count == null ? "—" : Number(profile.following_count).toLocaleString("en-IN")}</td><td>{profile.media_count == null ? "—" : Number(profile.media_count).toLocaleString("en-IN")}</td><td>{profile.average_engagement_rate == null ? "—" : `${Number(profile.average_engagement_rate).toFixed(2)}%`}</td><td><span className="status">{profile.sync_status || "Manual"}</span>{profile.sync_error && <small title={profile.sync_error}>Sync error</small>}</td><td><div className="cc-actions">{profile.platform === "Instagram" && <button className="view-business-button" disabled={saving} onClick={() => syncInstagram(profile)}>Sync</button>}<button className="view-business-button" disabled={saving} onClick={() => deleteProfile(profile)}>Remove</button></div></td></tr>)}{!loading && visible.length === 0 && <tr><td colSpan="8"><div className="empty-message">No social profiles saved yet. Add one to begin tracking.</div></td></tr>}</tbody></table></div>{loading && <p className="empty-message">Loading saved profiles…</p>}</section>
-    <p className="small-disclaimer">Instagram Business Discovery can retrieve eligible public professional-account data when Meta access is configured. Engagement is an estimate from the available recent-post likes and comments divided by follower count; if Meta does not return post metrics, it remains blank. Private analytics for other businesses are not available. Deeper client-account insights require that client to authorize your app.</p>
-    {showForm && <div className="business-modal-backdrop"><div className="business-modal"><div className="panel-heading"><div><span className="eyebrow">NEW SOCIAL PROFILE</span><h2>Add account</h2></div><button className="modal-close" onClick={() => setShowForm(false)}>×</button></div><form onSubmit={saveProfile}><div className="business-form-grid"><label className="full-width-field">HubSpot company<select value={form.companyHubSpotId} onChange={(event) => setForm({ ...form, companyHubSpotId: event.target.value })} required><option value="">Select company</option>{companies.map((company) => <option key={company.hubspotId} value={company.hubspotId}>{company.name}</option>)}</select></label><label>Platform<select value={form.platform} onChange={(event) => setForm({ ...form, platform: event.target.value })}><option>Instagram</option><option>Facebook</option><option>YouTube</option><option>LinkedIn</option></select></label><label>Username *<input value={form.username} onChange={(event) => setForm({ ...form, username: event.target.value.replace(/^@/, "") })} placeholder="brandhandle" required/></label><label className="full-width-field">Profile URL<input value={form.profileUrl} onChange={(event) => setForm({ ...form, profileUrl: event.target.value })} placeholder="https://www.instagram.com/brandhandle/"/></label></div><div className="business-form-actions"><button type="button" className="button-secondary" onClick={() => setShowForm(false)}>Cancel</button><button type="submit" className="button-primary" disabled={saving}>{saving ? "Saving…" : "Save profile"}</button></div></form></div></div>}
+  const count = (value) => value == null || !Number.isFinite(Number(value)) ? "—" : Number(value).toLocaleString("en-IN");
+  const syncable = (item) => ["Instagram", "Facebook", "YouTube"].includes(item.platform);
+
+  return <div className="page-content social-page">
+    <div className="page-heading"><div><div className="eyebrow">SECTION 05 / DIGITAL RESEARCH</div><h1>Social Intelligence<span>.</span></h1><p>Cross-platform public metrics and client performance snapshots.</p></div><div className="heading-actions"><button className="button-secondary" onClick={() => load()} disabled={loading || saving}>Refresh</button><button className="button-primary" onClick={() => setShowForm(true)}><Plus size={15}/> Add profile</button></div></div>
+    <div className="social-summary">
+      <div className="business-summary-card"><span>TOTAL PROFILES</span><strong>{profiles.length}</strong></div>
+      <div className="business-summary-card"><span>INSTAGRAM</span><strong>{profiles.filter((item) => item.platform === "Instagram").length}</strong></div>
+      <div className="business-summary-card"><span>FACEBOOK</span><strong>{profiles.filter((item) => item.platform === "Facebook").length}</strong></div>
+      <div className="business-summary-card"><span>YOUTUBE</span><strong>{profiles.filter((item) => item.platform === "YouTube").length}</strong></div>
+    </div>
+    {error && <div className="integration-alert" role="alert">{error}</div>}
+    {message && <div className="integration-success" role="status">{message}</div>}
+    <section className="panel">
+      <div className="cc-toolbar"><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search company or username…"/><select value={platform} onChange={(event) => setPlatform(event.target.value)}><option>All</option><option>Instagram</option><option>Facebook</option><option>YouTube</option><option>LinkedIn</option></select></div>
+      <div className="business-result-count">Showing {visible.length} of {profiles.length} saved social profiles <span>SUPABASE RECORDS</span></div>
+      <div className="table-scroll"><table className="cc-table"><thead><tr><th>BUSINESS</th><th>PLATFORM / USERNAME</th><th>FOLLOWERS / SUBSCRIBERS</th><th>TOTAL VIEWS</th><th>FOLLOWING</th><th>POSTS / VIDEOS</th><th>ENGAGEMENT</th><th>SYNC STATUS</th><th>ACTION</th></tr></thead><tbody>
+        {visible.map((profile) => <tr key={profile.id}>
+          <td><strong>{profile.company_name}</strong><small>{profile.company_pb_id || profile.company_hubspot_id}</small></td>
+          <td>{profile.platform}<small>@{profile.username}</small></td>
+          <td>{count(profile.followers_count)}</td>
+          <td>{profile.platform === "YouTube" ? count(profile.total_views) : "—"}</td>
+          <td>{profile.platform === "Instagram" ? count(profile.following_count) : "—"}</td>
+          <td>{count(profile.media_count)}</td>
+          <td>{profile.average_engagement_rate == null ? "—" : `${Number(profile.average_engagement_rate).toFixed(2)}%`}</td>
+          <td><span className="status">{profile.sync_status || "Manual"}</span>{profile.sync_error && <small title={profile.sync_error}>Sync error</small>}</td>
+          <td><div className="cc-actions">{syncable(profile) && <button className="view-business-button" disabled={saving} onClick={() => syncProfile(profile)}>Sync</button>}<button className="view-business-button" disabled={saving} onClick={() => deleteProfile(profile)}>Remove</button></div></td>
+        </tr>)}
+        {!loading && visible.length === 0 && <tr><td colSpan="9"><div className="empty-message">No social profiles saved yet. Add one to begin tracking.</div></td></tr>}
+      </tbody></table></div>
+      {loading && <p className="empty-message">Loading saved profiles…</p>}
+    </section>
+    <p className="small-disclaimer">Instagram metrics use the existing Meta Business Discovery connection. YouTube subscriber and lifetime view totals are public channel statistics from YouTube Data API; subscriber counts may be rounded by YouTube. YouTube watch time and audience-retention reports require the channel owner to authorise YouTube Analytics access, and retention is reported per video. The standard YouTube Analytics API does not expose the Studio returning-viewers metric. Facebook follower counts require Page access or approved Meta public Page metadata access; Page Insights may require a Page-admin connection. Private analytics for third-party accounts cannot be retrieved without the account owner's authorisation.</p>
+    {showForm && <div className="business-modal-backdrop"><div className="business-modal"><div className="panel-heading"><div><span className="eyebrow">NEW SOCIAL PROFILE</span><h2>Add account</h2></div><button className="modal-close" onClick={() => setShowForm(false)}>×</button></div><form onSubmit={saveProfile}><div className="business-form-grid"><label className="full-width-field">HubSpot company<select value={form.companyHubSpotId} onChange={(event) => setForm({ ...form, companyHubSpotId: event.target.value })} required><option value="">Select company</option>{companies.map((company) => <option key={company.hubspotId} value={company.hubspotId}>{company.name}</option>)}</select></label><label>Platform<select value={form.platform} onChange={(event) => setForm({ ...form, platform: event.target.value })}><option>Instagram</option><option>Facebook</option><option>YouTube</option><option>LinkedIn</option></select></label><label>Username / handle *<input value={form.username} onChange={(event) => setForm({ ...form, username: event.target.value.replace(/^@/, "") })} placeholder="brandhandle" required/></label><label className="full-width-field">Profile URL<input value={form.profileUrl} onChange={(event) => setForm({ ...form, profileUrl: event.target.value })} placeholder="Paste the full social profile URL"/></label></div><div className="business-form-actions"><button type="button" className="button-secondary" onClick={() => setShowForm(false)}>Cancel</button><button type="submit" className="button-primary" disabled={saving}>{saving ? "Saving…" : "Save profile"}</button></div></form></div></div>}
   </div>;
 }
 
