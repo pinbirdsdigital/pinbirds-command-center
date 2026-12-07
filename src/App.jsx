@@ -346,11 +346,38 @@ async function callCommandCenter(action, payload = {}) {
   const { data, error } = await supabase.functions.invoke("hubspot-companies", {
     body: { action, ...payload },
   });
-  if (error) throw new Error(error.message || `Unable to run ${action}.`);
-  if (!data?.success) throw new Error(data?.error || `${action} failed.`);
+
+  if (error) {
+    let backendMessage = "";
+    const status = error.context?.status;
+
+    // Supabase FunctionsHttpError stores the Edge Function's JSON response
+    // in error.context. Reading it reveals the function's actual error
+    // instead of the generic "non-2xx status code" message.
+    if (typeof error.context?.json === "function") {
+      try {
+        const details = await error.context.json();
+        backendMessage =
+          details?.error ||
+          details?.message ||
+          details?.msg ||
+          (details ? JSON.stringify(details) : "");
+      } catch (_) {
+        // The response may not contain JSON; fall back to the SDK message.
+      }
+    }
+
+    const statusLabel = status ? ` (HTTP ${status})` : "";
+    const detail = backendMessage || error.message || `Unable to run ${action}.`;
+    throw new Error(`${action}: ${detail}${statusLabel}`);
+  }
+
+  if (!data?.success) {
+    throw new Error(data?.error || `${action} failed.`);
+  }
+
   return data;
 }
-
 async function syncHubSpotActivities({
   force = false,
   deals = [],
