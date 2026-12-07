@@ -65,7 +65,7 @@ function mapHubSpotCompany(record) {
   const priority = ["high", "medium", "low"].includes(priorityRaw)
     ? priorityRaw.charAt(0).toUpperCase() + priorityRaw.slice(1)
     : "Unassigned";
-  const location = [properties.city, properties.state, properties.country]
+  const location = [properties.address, properties.city, properties.state, properties.zip, properties.country]
     .filter(Boolean)
     .join(", ");
 
@@ -79,6 +79,14 @@ function mapHubSpotCompany(record) {
     city: location || "Not set",
     website: properties.website || properties.domain || "Not set",
     phone: properties.phone || "Not set",
+    description: properties.description || "",
+    marketingAgency: properties.current_marketing_agency || "",
+    marketingBudget: properties.estimate_marketing_budget || "",
+    employees: properties.numberofemployees || "",
+    annualRevenue: properties.annualrevenue || "",
+    ownerId: properties.hubspot_owner_id || "",
+    createdAt: record.createdAt || properties.createdate || "",
+    updatedAt: record.updatedAt || properties.hs_lastmodifieddate || "",
     rating: "Not connected",
     reviews: "—",
     priority,
@@ -343,10 +351,15 @@ async function callCommandCenter(action, payload = {}) {
   return data;
 }
 
-async function syncHubSpotActivities({ force = false } = {}) {
+async function syncHubSpotActivities({
+  force = false,
+  deals = [],
+  companyResult: suppliedCompanyResult = null,
+  contactResult: suppliedContactResult = null,
+} = {}) {
   const [companyResult, contactResult] = await Promise.all([
-    syncHubSpotCompanies({ force }),
-    syncHubSpotContacts({ force }),
+    suppliedCompanyResult || syncHubSpotCompanies({ force }),
+    suppliedContactResult || syncHubSpotContacts({ force }),
   ]);
   const records = [];
   let newlyRegistered = 0;
@@ -365,8 +378,9 @@ async function syncHubSpotActivities({ force = false } = {}) {
 
   const companyByHubSpotId = new Map(companyResult.companies.map((item) => [String(item.hubspotId), item]));
   const contactByHubSpotId = new Map(contactResult.contacts.map((item) => [String(item.hubspotId), item]));
+  const dealByHubSpotId = new Map(deals.map((item) => [String(item.hubspotId), item]));
   return {
-    activities: records.map((record) => mapHubSpotActivity(record, companyByHubSpotId, contactByHubSpotId)),
+    activities: records.map((record) => mapHubSpotActivity(record, companyByHubSpotId, contactByHubSpotId, dealByHubSpotId)),
     newlyRegistered,
     pageCount,
     hasMore: Boolean(cursor),
@@ -501,36 +515,79 @@ function CallingWorkspace() {
   </div>;
 }
 
+
 function Businesses() {
   const [businesses, setBusinesses] = useState([]);
+  const [contacts, setContacts] = useState([]);
+  const [deals, setDeals] = useState([]);
+  const [activities, setActivities] = useState([]);
+  const [socialProfiles, setSocialProfiles] = useState([]);
+  const [clientAccounts, setClientAccounts] = useState([]);
   const [searchTerm, setSearchTerm] = useState("");
-  const [industryFilter, setIndustryFilter] = useState("All");
   const [priorityFilter, setPriorityFilter] = useState("All");
   const [selectedId, setSelectedId] = useState("");
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState("");
-  const [syncMessage, setSyncMessage] = useState("");
 
-  async function loadBusinesses({ showRefresh = false } = {}) {
+  async function loadBusinessWorkspace({ showRefresh = false } = {}) {
     if (showRefresh) setRefreshing(true);
     else setLoading(true);
     setError("");
-    setSyncMessage("");
 
+    // Refresh the underlying shared caches. Data is still created/edited in
+    // each original section; this page only assembles it into one profile.
+    hubSpotSyncCache = null;
+    hubSpotSyncPromise = null;
+    hubSpotContactsCache = null;
+    hubSpotContactsPromise = null;
+    hubSpotDealsCache = null;
+    hubSpotDealsPromise = null;
+
+    const errors = [];
     try {
-      const result = await syncHubSpotCompanies({ force: showRefresh });
-      setBusinesses(result.companies);
-      setSelectedId((current) => result.companies.some((business) => business.id === current)
+      // Load in dependency order so contacts/deals/activities share the same
+      // current company and contact maps without issuing redundant requests.
+      const companyResult = await syncHubSpotCompanies({ force: true });
+      const contactResult = await syncHubSpotContacts();
+
+      const [dealResultSettled, socialResultSettled, clientResultSettled] = await Promise.allSettled([
+        syncHubSpotDeals(),
+        callCommandCenter("socialList"),
+        callCommandCenter("clientList"),
+      ]);
+
+      const dealResult = dealResultSettled.status === "fulfilled" ? dealResultSettled.value : null;
+      const socialResult = socialResultSettled.status === "fulfilled" ? socialResultSettled.value : null;
+      const clientResult = clientResultSettled.status === "fulfilled" ? clientResultSettled.value : null;
+
+      if (!dealResult) errors.push("Deals: " + (dealResultSettled.reason?.message || "could not load"));
+      if (!socialResult) errors.push("Social profiles: " + (socialResultSettled.reason?.message || "could not load"));
+      if (!clientResult) errors.push("Client accounts: " + (clientResultSettled.reason?.message || "could not load"));
+
+      let activityResult = null;
+      try {
+        activityResult = await syncHubSpotActivities({
+          deals: dealResult?.deals || [],
+          companyResult,
+          contactResult,
+        });
+      } catch (activityError) {
+        errors.push("Activities: " + (activityError.message || "could not load"));
+      }
+
+      setBusinesses(companyResult.companies || []);
+      setContacts(contactResult.contacts || []);
+      setDeals(dealResult?.deals || []);
+      setActivities(activityResult?.activities || []);
+      setSocialProfiles(socialResult?.profiles || []);
+      setClientAccounts(clientResult?.clients || []);
+      setSelectedId((current) => (companyResult.companies || []).some((business) => business.id === current)
         ? current
-        : (result.companies[0]?.id || ""));
-      setSyncMessage(
-        `${result.companies.length} live companies loaded · ${result.newlyRegistered} new Pinbirds IDs assigned` +
-        (result.hasMore ? " · First 2,000 records loaded" : "")
-      );
+        : (companyResult.companies?.[0]?.id || ""));
+      setError(errors.join(" · "));
     } catch (loadError) {
-      console.error("Businesses HubSpot sync failed:", loadError);
-      setError(loadError.message || "Could not load HubSpot companies.");
+      setError(loadError.message || "Could not load the business workspace.");
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -538,139 +595,316 @@ function Businesses() {
   }
 
   useEffect(() => {
-    let active = true;
-    syncHubSpotCompanies()
-      .then((result) => {
-        if (!active) return;
-        setBusinesses(result.companies);
-        setSelectedId(result.companies[0]?.id || "");
-        setSyncMessage(
-          `${result.companies.length} live companies loaded · ${result.newlyRegistered} new Pinbirds IDs assigned` +
-          (result.hasMore ? " · First 2,000 records loaded" : "")
-        );
-      })
-      .catch((loadError) => {
-        if (!active) return;
-        console.error("Businesses HubSpot sync failed:", loadError);
-        setError(loadError.message || "Could not load HubSpot companies.");
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => { active = false; };
+    Promise.resolve().then(() => loadBusinessWorkspace());
   }, []);
 
-  const industries = [...new Set(businesses.map((business) => business.industry).filter(Boolean))].sort();
   const filteredBusinesses = businesses.filter((business) => {
-    const searchable = `${business.name} ${business.contact?.name || ""} ${business.city} ${business.hubspotId}`.toLowerCase();
-    const matchesSearch = searchable.includes(searchTerm.toLowerCase());
-    const matchesIndustry = industryFilter === "All" || business.industry === industryFilter;
-    const matchesPriority = priorityFilter === "All" || business.priority === priorityFilter;
-    return matchesSearch && matchesIndustry && matchesPriority;
+    const searchable = [
+      business.name,
+      business.industry,
+      business.subIndustry,
+      business.city,
+      business.phone,
+      business.hubspotId,
+    ].join(" ").toLowerCase();
+    return searchable.includes(searchTerm.toLowerCase())
+      && (priorityFilter === "All" || business.priority === priorityFilter);
   });
-  const selectedBusiness = businesses.find((business) => business.id === selectedId);
+
+  const groupedBusinesses = filteredBusinesses.reduce((groups, business) => {
+    const industry = business.industry || "Unassigned";
+    if (!groups[industry]) groups[industry] = [];
+    groups[industry].push(business);
+    return groups;
+  }, {});
+  const industryGroups = Object.entries(groupedBusinesses).sort((a, b) => a[0].localeCompare(b[0]));
+  const selectedBusiness = businesses.find((business) => business.id === selectedId) || null;
+
+  const selectedContacts = selectedBusiness
+    ? contacts.filter((contact) => String(contact.companyHubSpotId) === String(selectedBusiness.hubspotId))
+    : [];
+  const selectedDeals = selectedBusiness
+    ? deals.filter((deal) => String(deal.companyHubSpotId) === String(selectedBusiness.hubspotId))
+      .sort((a, b) => String(b.createdAt || b.closeDate || "").localeCompare(String(a.createdAt || a.closeDate || "")))
+    : [];
+  const selectedActivities = selectedBusiness
+    ? activities.filter((activity) => String(activity.companyHubSpotId) === String(selectedBusiness.hubspotId))
+      .sort((a, b) => String(b.dueDate || b.createdAt || "").localeCompare(String(a.dueDate || a.createdAt || "")))
+    : [];
+  const selectedSocialProfiles = selectedBusiness
+    ? socialProfiles.filter((profile) => String(profile.company_hubspot_id) === String(selectedBusiness.hubspotId))
+    : [];
+  const selectedClientAccount = selectedBusiness
+    ? clientAccounts.find((client) => String(client.hubspot_company_id) === String(selectedBusiness.hubspotId))
+    : null;
 
   const highPriorityCount = businesses.filter((business) => business.priority === "High").length;
-  const newProspectCount = businesses.filter((business) => business.status.toLowerCase() === "new").length;
+  const newProspectCount = businesses.filter((business) => /new/i.test(business.status || "")).length;
+  const formatDate = (value) => {
+    if (!value) return "Not set";
+    const date = new Date(value);
+    return Number.isNaN(date.getTime())
+      ? String(value)
+      : date.toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" });
+  };
+  const formatCount = (value) => value == null ? "—" : Number(value).toLocaleString("en-IN");
+  const formatLink = (value) => {
+    if (!value || value === "Not set") return "";
+    return /^https?:\/\//i.test(value) ? value : "https://" + value;
+  };
 
   return (
-    <div className="page-content businesses-page">
+    <div className="page-content businesses-page business-360-page">
       <div className="page-heading">
         <div>
-          <div className="eyebrow">SECTION 03 / HUBSPOT COMPANY REGISTER</div>
+          <div className="eyebrow">SECTION 03 / BUSINESS 360</div>
           <h1>Businesses<span>.</span></h1>
-          <p>Live company records from HubSpot with automatically assigned Pinbirds IDs.</p>
+          <p>One consolidated profile for every business. Add and update records in their original sections; review everything here.</p>
         </div>
         <div className="heading-actions">
-          <button className="button-secondary" onClick={() => loadBusinesses({ showRefresh: true })} disabled={loading || refreshing}>
-            {refreshing ? "Syncing…" : "Refresh / Sync"}
+          <button className="button-secondary" onClick={() => loadBusinessWorkspace({ showRefresh: true })} disabled={loading || refreshing}>
+            {refreshing ? "Refreshing all data…" : "Refresh all data"}
           </button>
-          <a className="button-primary" href="https://app.hubspot.com" target="_blank" rel="noreferrer">Add in HubSpot <ArrowUpRight size={15} /></a>
+          <a className="button-primary" href="https://app.hubspot.com" target="_blank" rel="noreferrer">
+            Open HubSpot <ArrowUpRight size={15} />
+          </a>
         </div>
       </div>
 
-      {error && <div className="integration-alert" role="alert">HubSpot sync failed: {error}</div>}
-      {syncMessage && <p className="small-disclaimer">{syncMessage}</p>}
+      {error && <div className="integration-alert" role="alert">Some sections could not be loaded: {error}</div>}
 
-      <div className="business-summary">
+      <div className="business-summary business-360-summary">
         <div className="business-summary-card"><span>TOTAL BUSINESSES</span><strong>{loading ? "—" : businesses.length}</strong></div>
         <div className="business-summary-card"><span>HIGH PRIORITY</span><strong>{loading ? "—" : highPriorityCount}</strong></div>
+        <div className="business-summary-card"><span>CONTACTS</span><strong>{loading ? "—" : contacts.length}</strong></div>
+        <div className="business-summary-card"><span>DEALS</span><strong>{loading ? "—" : deals.length}</strong></div>
         <div className="business-summary-card"><span>NEW PROSPECTS</span><strong>{loading ? "—" : newProspectCount}</strong></div>
       </div>
 
-      <section className="panel businesses-table-panel">
-        <div className="business-toolbar">
-          <div className="business-search"><Search size={16} /><input placeholder="Search companies, locations or HubSpot IDs…" value={searchTerm} onChange={(event) => setSearchTerm(event.target.value)} /></div>
-          <select value={industryFilter} onChange={(event) => setIndustryFilter(event.target.value)}>
-            <option value="All">All industries</option>
-            {industries.map((industry) => <option key={industry} value={industry}>{industry}</option>)}
-          </select>
-          <select value={priorityFilter} onChange={(event) => setPriorityFilter(event.target.value)}>
+      <div className="business-360-layout">
+        <aside className="panel business-directory-panel">
+          <div className="panel-heading">
+            <div><span className="eyebrow">BUSINESS DIRECTORY</span><h2>By industry</h2></div>
+            <span className="panel-tag">{filteredBusinesses.length} / {businesses.length}</span>
+          </div>
+          <div className="business-360-search">
+            <Search size={16} />
+            <input placeholder="Search businesses…" value={searchTerm} onChange={(event) => setSearchTerm(event.target.value)} />
+          </div>
+          <select className="business-360-priority" value={priorityFilter} onChange={(event) => setPriorityFilter(event.target.value)}>
             <option value="All">All priorities</option>
             <option value="High">High priority</option>
             <option value="Medium">Medium priority</option>
             <option value="Low">Low priority</option>
             <option value="Unassigned">Unassigned</option>
           </select>
-        </div>
-
-        <div className="business-result-count">
-          {loading ? "Loading HubSpot companies…" : `Showing ${filteredBusinesses.length} of ${businesses.length} HubSpot companies`}
-          <span>LIVE HUBSPOT DATA</span>
-        </div>
-
-        <div className="table-scroll">
-          <table className="business-table">
-            <thead><tr><th>BUSINESS / PINBIRDS ID</th><th>INDUSTRY</th><th>LOCATION</th><th>PHONE</th><th>PRIORITY</th><th>LEAD STATUS</th><th>ACTION</th></tr></thead>
-            <tbody>
-              {filteredBusinesses.map((business) => (
-                <tr key={business.hubspotId} className={selectedId === business.id ? "selected-business-row" : ""}>
-                  <td><button className="business-name-button" onClick={() => setSelectedId(business.id)}><strong>{business.name}</strong><small>{business.pbId || "Pinbirds ID pending"} · HS {business.hubspotId}</small></button></td>
-                  <td><div>{business.industry}</div><small>{business.subIndustry}</small></td>
-                  <td>{business.city}</td>
-                  <td>{business.phone}</td>
-                  <td><span className={`priority ${business.priority.toLowerCase()}`}>{business.priority}</span></td>
-                  <td>{business.status}</td>
-                  <td><button className="view-business-button" onClick={() => setSelectedId(business.id)}>View →</button></td>
-                </tr>
-              ))}
-              {!loading && filteredBusinesses.length === 0 && <tr><td colSpan="7"><div className="empty-message">{error ? "Company data could not be loaded. Check the integration error above." : "No HubSpot companies match this search or filter."}</div></td></tr>}
-            </tbody>
-          </table>
-        </div>
-      </section>
-
-      {selectedBusiness && (
-        <section className="panel business-detail-panel">
-          <div className="panel-heading">
-            <div><span className="eyebrow">LIVE HUBSPOT COMPANY PROFILE</span><h2>{selectedBusiness.name}</h2></div>
-            <span className={`priority ${selectedBusiness.priority.toLowerCase()}`}>{selectedBusiness.priority} Priority</span>
+          <div className="business-directory-groups">
+            {industryGroups.map(([industry, items]) => (
+              <details className="business-industry-group" open key={industry}>
+                <summary><span>{industry}</span><strong>{items.length}</strong></summary>
+                <div className="business-directory-items">
+                  {items.map((business) => (
+                    <button
+                      type="button"
+                      key={business.hubspotId}
+                      className={"business-directory-item" + (selectedId === business.id ? " active" : "")}
+                      onClick={() => setSelectedId(business.id)}
+                    >
+                      <span className="business-directory-initial">{(business.name || "?").charAt(0).toUpperCase()}</span>
+                      <span className="business-directory-copy">
+                        <strong>{business.name}</strong>
+                        <small>{business.subIndustry} · {business.city}</small>
+                      </span>
+                      <span className={"priority " + String(business.priority || "Unassigned").toLowerCase()}>{business.priority}</span>
+                    </button>
+                  ))}
+                </div>
+              </details>
+            ))}
+            {!loading && industryGroups.length === 0 && <p className="empty-message">{error ? "Business records could not be loaded." : "No businesses match this search."}</p>}
+            {loading && <p className="empty-message">Loading businesses…</p>}
           </div>
-          <div className="business-detail-grid">
-            <div><span>PINBIRDS ID</span><strong>{selectedBusiness.pbId || "Pending registry sync"}</strong></div>
-            <div><span>HUBSPOT RECORD ID</span><strong>{selectedBusiness.hubspotId}</strong></div>
-            <div><span>INDUSTRY</span><strong>{selectedBusiness.industry}</strong></div>
-            <div><span>SUB-INDUSTRY</span><strong>{selectedBusiness.subIndustry}</strong></div>
-            <div><span>LOCATION</span><strong>{selectedBusiness.city}</strong></div>
-            <div><span>PHONE</span><strong>{selectedBusiness.phone}</strong></div>
-            <div><span>WEBSITE</span><strong>{selectedBusiness.website}</strong></div>
-            <div><span>LEAD STATUS</span><strong>{selectedBusiness.status}</strong></div>
-            <div><span>CONTACT PERSON</span><strong>Use the HubSpot Contacts record</strong></div>
-            <div><span>GOOGLE RATING</span><strong>Not connected</strong></div>
-          </div>
-          <div className="business-services-detail">
-            <span>INTERESTED SERVICES</span>
-            <div className="service-tags">{selectedBusiness.services.length ? selectedBusiness.services.map((service) => <span key={service}>{service}</span>) : <small>No services assigned in HubSpot.</small>}</div>
-          </div>
-          <p className="small-disclaimer">{selectedBusiness.research}</p>
-          <p className="small-disclaimer">Changes to company records must currently be made in HubSpot. Use Refresh / Sync to pull the latest values and Pinbirds ID mapping.</p>
-        </section>
-      )}
+        </aside>
+
+        <main className="business-360-detail">
+          {!selectedBusiness ? (
+            <section className="panel business-360-empty">
+              <p className="empty-message">{loading ? "Loading the business workspace…" : "Select a business to see its complete profile."}</p>
+            </section>
+          ) : (
+            <>
+              <section className="panel business-360-hero">
+                <div className="business-360-hero-top">
+                  <div>
+                    <span className="eyebrow">CONSOLIDATED BUSINESS PROFILE</span>
+                    <h2>{selectedBusiness.name}</h2>
+                    <p>{selectedBusiness.subIndustry} · {selectedBusiness.city}</p>
+                  </div>
+                  <span className={"priority " + String(selectedBusiness.priority || "Unassigned").toLowerCase()}>{selectedBusiness.priority} Priority</span>
+                </div>
+                <div className="business-360-actions">
+                  {selectedBusiness.phone && selectedBusiness.phone !== "Not set" && (
+                    <a className="button-primary" href={"tel:" + selectedBusiness.phone.replace(/[^+\d]/g, "")}>Call business</a>
+                  )}
+                  {formatLink(selectedBusiness.website) && (
+                    <a className="button-secondary" href={formatLink(selectedBusiness.website)} target="_blank" rel="noreferrer">
+                      Website <ArrowUpRight size={14} />
+                    </a>
+                  )}
+                  <span className="panel-tag">{selectedBusiness.pbId || "Pinbirds ID pending"}</span>
+                </div>
+                <div className="business-360-stat-grid">
+                  <div><strong>{selectedContacts.length}</strong><span>CONTACTS</span></div>
+                  <div><strong>{selectedSocialProfiles.length}</strong><span>SOCIAL PROFILES</span></div>
+                  <div><strong>{selectedDeals.length}</strong><span>ALL DEALS</span></div>
+                  <div><strong>{selectedActivities.length}</strong><span>ACTIVITIES</span></div>
+                </div>
+              </section>
+
+              <section className="panel business-360-section">
+                <div className="panel-heading"><div><span className="eyebrow">01 / COMPANY RECORD</span><h3>Business information</h3></div><span className="panel-tag">HUBSPOT</span></div>
+                <div className="business-360-fields">
+                  <div><span>HubSpot ID</span><strong>{selectedBusiness.hubspotId}</strong></div>
+                  <div><span>Industry</span><strong>{selectedBusiness.industry}</strong></div>
+                  <div><span>Sub-industry</span><strong>{selectedBusiness.subIndustry}</strong></div>
+                  <div><span>Location</span><strong>{selectedBusiness.city}</strong></div>
+                  <div><span>Phone</span><strong>{selectedBusiness.phone}</strong></div>
+                  <div><span>Website</span><strong>{selectedBusiness.website}</strong></div>
+                  <div><span>Lead status</span><strong>{selectedBusiness.status}</strong></div>
+                  <div><span>Priority</span><strong>{selectedBusiness.priority}</strong></div>
+                  <div><span>Current marketing agency</span><strong>{selectedBusiness.marketingAgency || "Not set"}</strong></div>
+                  <div><span>Estimated marketing budget</span><strong>{selectedBusiness.marketingBudget || "Not set"}</strong></div>
+                  <div><span>Employees</span><strong>{selectedBusiness.employees || "Not set"}</strong></div>
+                  <div><span>Annual revenue</span><strong>{selectedBusiness.annualRevenue || "Not set"}</strong></div>
+                  <div><span>Company owner ID</span><strong>{selectedBusiness.ownerId || "Not assigned"}</strong></div>
+                  <div><span>Created</span><strong>{formatDate(selectedBusiness.createdAt)}</strong></div>
+                  <div><span>Last updated</span><strong>{formatDate(selectedBusiness.updatedAt)}</strong></div>
+                  <div className="business-360-field-wide"><span>Description</span><strong>{selectedBusiness.description || "No description recorded."}</strong></div>
+                </div>
+                <div className="business-services-detail">
+                  <span>INTERESTED SERVICES</span>
+                  <div className="service-tags">
+                    {selectedBusiness.services.length
+                      ? selectedBusiness.services.map((service) => <span key={service}>{service}</span>)
+                      : <small>No services assigned.</small>}
+                  </div>
+                </div>
+              </section>
+
+              <section className="panel business-360-section">
+                <div className="panel-heading"><div><span className="eyebrow">02 / PEOPLE</span><h3>Associated contacts</h3></div><span className="panel-tag">{selectedContacts.length} CONTACTS</span></div>
+                {selectedContacts.length ? (
+                  <div className="business-360-record-list">
+                    {selectedContacts.map((contact) => (
+                      <article className="business-360-record" key={contact.hubspotId}>
+                        <div className="business-360-record-main">
+                          <strong>{[contact.firstName, contact.lastName].filter(Boolean).join(" ") || contact.email || "Unnamed contact"}</strong>
+                          <small>{contact.jobTitle || "Role not set"} · {contact.leadStatus || "Status not set"}</small>
+                        </div>
+                        <div className="business-360-record-links">
+                          {contact.email && <a href={"mailto:" + contact.email}>{contact.email}</a>}
+                          {contact.phone && <a href={"tel:" + contact.phone.replace(/[^+\d]/g, "")}>{contact.phone}</a>}
+                        </div>
+                      </article>
+                    ))}
+                  </div>
+                ) : <p className="empty-message">No contacts are associated with this company in HubSpot.</p>}
+              </section>
+
+              <section className="panel business-360-section">
+                <div className="panel-heading"><div><span className="eyebrow">03 / DIGITAL PRESENCE</span><h3>Social profiles & audience</h3></div><span className="panel-tag">{selectedSocialProfiles.length} PROFILES</span></div>
+                {selectedSocialProfiles.length ? (
+                  <div className="business-360-social-grid">
+                    {selectedSocialProfiles.map((profile) => (
+                      <article className="business-360-social-card" key={profile.id}>
+                        <div className="business-360-social-heading">
+                          <strong>{profile.platform}</strong>
+                          <span className="status">{profile.sync_status || "Manual"}</span>
+                        </div>
+                        <a href={profile.profile_url || (profile.platform === "Instagram" ? "https://www.instagram.com/" + profile.username + "/" : undefined)} target="_blank" rel="noreferrer">
+                          @{profile.username} <ArrowUpRight size={13} />
+                        </a>
+                        <div className="business-360-social-metrics">
+                          <div><strong>{formatCount(profile.followers_count)}</strong><span>FOLLOWERS</span></div>
+                          <div><strong>{formatCount(profile.following_count)}</strong><span>FOLLOWING</span></div>
+                          <div><strong>{formatCount(profile.media_count)}</strong><span>POSTS</span></div>
+                          <div><strong>{profile.average_engagement_rate == null ? "—" : Number(profile.average_engagement_rate).toFixed(2) + "%"}</strong><span>ENGAGEMENT</span></div>
+                        </div>
+                        <small>Last synced: {formatDate(profile.last_synced_at)}</small>
+                        {profile.sync_error && <small className="business-360-error">{profile.sync_error}</small>}
+                      </article>
+                    ))}
+                  </div>
+                ) : <p className="empty-message">No social profiles are saved for this company. Add them in Social Intelligence.</p>}
+              </section>
+
+              <section className="panel business-360-section">
+                <div className="panel-heading"><div><span className="eyebrow">04 / COMMERCIAL HISTORY</span><h3>Deals & sales history</h3></div><span className="panel-tag">{selectedDeals.length} TOTAL · OPEN AND CLOSED</span></div>
+                {selectedDeals.length ? (
+                  <div className="business-360-table-wrap">
+                    <table className="business-360-table">
+                      <thead><tr><th>DEAL</th><th>VALUE</th><th>PIPELINE / STAGE</th><th>CONTACT</th><th>CLOSE DATE</th></tr></thead>
+                      <tbody>{selectedDeals.map((deal) => (
+                        <tr key={deal.hubspotId}>
+                          <td><strong>{deal.name}</strong><small>{deal.pbId || "HubSpot " + deal.hubspotId}</small></td>
+                          <td>{formatINR(deal.amount)}</td>
+                          <td>{deal.pipelineName}<small>{deal.stage}</small></td>
+                          <td>{deal.contactName}</td>
+                          <td>{formatDate(deal.closeDate)}</td>
+                        </tr>
+                      ))}</tbody>
+                    </table>
+                  </div>
+                ) : <p className="empty-message">No deals are associated with this company. Deals added in the sales pipeline will appear here.</p>}
+              </section>
+
+              <section className="panel business-360-section">
+                <div className="panel-heading"><div><span className="eyebrow">05 / RELATIONSHIP HISTORY</span><h3>Calls, tasks & follow-ups</h3></div><span className="panel-tag">{selectedActivities.length} ACTIVITIES</span></div>
+                {selectedActivities.length ? (
+                  <div className="business-360-timeline">
+                    {selectedActivities.map((activity) => (
+                      <article className="business-360-timeline-item" key={activity.hubspotId}>
+                        <div className="business-360-timeline-marker" />
+                        <div className="business-360-timeline-content">
+                          <div><strong>{activity.title}</strong><span className="status">{activity.status}</span></div>
+                          <p>{activity.type} · {activity.dueDate || "No due date"} · {activity.owner}</p>
+                          {activity.contactName !== "Not associated" && <small>Contact: {activity.contactName}</small>}
+                          {activity.dealName && <small>Deal: {activity.dealName}</small>}
+                          {activity.notes && <small>{activity.notes}</small>}
+                        </div>
+                      </article>
+                    ))}
+                  </div>
+                ) : <p className="empty-message">No company-linked activities found. Activities linked to this company, its contacts or its deals appear here.</p>}
+              </section>
+
+              <section className="panel business-360-section">
+                <div className="panel-heading"><div><span className="eyebrow">06 / CLIENT DELIVERY</span><h3>Client account</h3></div><span className="panel-tag">{selectedClientAccount ? "REGISTERED" : "NOT REGISTERED"}</span></div>
+                {selectedClientAccount ? (
+                  <div className="business-360-fields">
+                    <div><span>Account status</span><strong>{selectedClientAccount.status || "Not set"}</strong></div>
+                    <div><span>Payment status</span><strong>{selectedClientAccount.payment_status || "Not set"}</strong></div>
+                    <div><span>Monthly retainer</span><strong>{formatINR(selectedClientAccount.monthly_retainer)}</strong></div>
+                    <div><span>One-time fee</span><strong>{formatINR(selectedClientAccount.one_time_fee)}</strong></div>
+                    <div><span>Contract start</span><strong>{formatDate(selectedClientAccount.contract_start)}</strong></div>
+                    <div><span>Contract end</span><strong>{formatDate(selectedClientAccount.contract_end)}</strong></div>
+                    <div><span>Renewal date</span><strong>{formatDate(selectedClientAccount.renewal_date)}</strong></div>
+                    <div><span>Account manager</span><strong>{selectedClientAccount.account_manager || "Not assigned"}</strong></div>
+                    <div className="business-360-field-wide"><span>Account notes</span><strong>{selectedClientAccount.notes || "No notes recorded."}</strong></div>
+                  </div>
+                ) : <p className="empty-message">No client account is registered. Add it in Client Management when this prospect becomes a client.</p>}
+              </section>
+
+              <p className="business-360-footnote">
+                This is a consolidated, read-only view. Add or edit companies, contacts, social profiles, deals and activities in their existing sections; refresh this page to pull the latest records.
+              </p>
+            </>
+          )}
+        </main>
+      </div>
     </div>
   );
 }
-
-
 function Contacts() {
   const [contacts, setContacts] = useState([]);
   const [companies, setCompanies] = useState([]);
@@ -1637,12 +1871,15 @@ function getActivityDateOffset(offset) {
   return `${year}-${month}-${day}`;
 }
 
-function mapHubSpotActivity(record, companyByHubSpotId, contactByHubSpotId) {
+function mapHubSpotActivity(record, companyByHubSpotId, contactByHubSpotId, dealByHubSpotId = new Map()) {
   const properties = record?.properties || {};
-  const companyHubSpotId = String(record?.associations?.companies?.results?.[0]?.id || "");
+  const directCompanyHubSpotId = String(record?.associations?.companies?.results?.[0]?.id || "");
   const contactHubSpotId = String(record?.associations?.contacts?.results?.[0]?.id || "");
-  const company = companyHubSpotId ? companyByHubSpotId.get(companyHubSpotId) : null;
+  const dealHubSpotId = String(record?.associations?.deals?.results?.[0]?.id || "");
   const contact = contactHubSpotId ? contactByHubSpotId.get(contactHubSpotId) : null;
+  const deal = dealHubSpotId ? dealByHubSpotId.get(dealHubSpotId) : null;
+  const companyHubSpotId = directCompanyHubSpotId || String(contact?.companyHubSpotId || deal?.companyHubSpotId || "");
+  const company = companyHubSpotId ? companyByHubSpotId.get(companyHubSpotId) : null;
   const rawTimestamp = Number(properties.hs_timestamp || properties.hs_createdate || record.createdAt || 0);
   const due = Number.isFinite(rawTimestamp) && rawTimestamp > 0 ? new Date(rawTimestamp) : null;
   const typeMap = {
@@ -1661,7 +1898,7 @@ function mapHubSpotActivity(record, companyByHubSpotId, contactByHubSpotId) {
   };
   const priorityMap = { HIGH: "High", MEDIUM: "Medium", LOW: "Low" };
   return {
-    id: record.pb_id || `HS-${record.id}`,
+    id: record.pb_id || "HS-" + record.id,
     pbId: record.pb_id || "",
     hubspotId: String(record.id || ""),
     type: typeMap[String(properties.hs_task_type || "TODO").toUpperCase()] || "Task",
@@ -1672,12 +1909,18 @@ function mapHubSpotActivity(record, companyByHubSpotId, contactByHubSpotId) {
     contactId: contact?.id || "",
     contactHubSpotId,
     contactName: contact
-      ? `${contact.firstName} ${contact.lastName}`.trim() || contact.email || "Associated contact"
+      ? [contact.firstName, contact.lastName].filter(Boolean).join(" ") || contact.email || "Associated contact"
       : (contactHubSpotId ? "Associated contact" : "Not associated"),
+    dealHubSpotId,
+    dealName: deal?.name || "",
     ownerId: String(properties.hubspot_owner_id || ""),
-    owner: properties.hubspot_owner_id ? `HubSpot owner ${properties.hubspot_owner_id}` : "Unassigned",
-    dueDate: due && !Number.isNaN(due.getTime()) ? `${due.getFullYear()}-${String(due.getMonth() + 1).padStart(2, "0")}-${String(due.getDate()).padStart(2, "0")}` : "",
-    dueTime: due && !Number.isNaN(due.getTime()) ? `${String(due.getHours()).padStart(2, "0")}:${String(due.getMinutes()).padStart(2, "0")}` : "",
+    owner: properties.hubspot_owner_id ? "HubSpot owner " + properties.hubspot_owner_id : "Unassigned",
+    dueDate: due && !Number.isNaN(due.getTime())
+      ? due.getFullYear() + "-" + String(due.getMonth() + 1).padStart(2, "0") + "-" + String(due.getDate()).padStart(2, "0")
+      : "",
+    dueTime: due && !Number.isNaN(due.getTime())
+      ? String(due.getHours()).padStart(2, "0") + ":" + String(due.getMinutes()).padStart(2, "0")
+      : "",
     priority: priorityMap[String(properties.hs_task_priority || "MEDIUM").toUpperCase()] || "Medium",
     status: statusMap[String(properties.hs_task_status || "NOT_STARTED").toUpperCase()] || "Pending",
     notes: properties.hs_task_body || "",

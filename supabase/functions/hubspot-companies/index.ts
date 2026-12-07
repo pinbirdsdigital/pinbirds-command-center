@@ -4,7 +4,8 @@ import { withSupabase } from "jsr:@supabase/server@^1";
 const HUBSPOT_BASE_URL = "https://api.hubapi.com";
 
 const COMPANY_PROPERTIES = [
-  "name", "domain", "phone", "website", "city", "state", "zip", "country",
+  "name", "domain", "phone", "website", "address", "city", "state", "zip", "country",
+  "description", "hubspot_owner_id", "numberofemployees", "annualrevenue", "createdate", "hs_lastmodifieddate",
   "industry", "industry_name", "pinbirds_sub_industry", "prospect_priority",
   "services_interested", "current_marketing_agency", "estimate_marketing_budget",
   "hs_lead_status", "lifecyclestage",

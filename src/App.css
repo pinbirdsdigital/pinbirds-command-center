@@ -5451,3 +5451,416 @@ textarea::placeholder {
     animation-iteration-count: 1 !important;
   }
 }
+
+/* BUSINESS 360 UNIFIED VIEW */
+.business-360-summary {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+.business-360-layout {
+  display: grid;
+  grid-template-columns: minmax(280px, 0.78fr) minmax(0, 1.8fr);
+  align-items: start;
+  gap: 18px;
+}
+.business-directory-panel {
+  position: sticky;
+  top: 18px;
+  min-width: 0;
+  padding: 18px;
+}
+.business-360-search {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin: 14px 0 9px;
+  padding: 0 12px;
+  min-height: 42px;
+  border: 1px solid var(--border, #deded8);
+  border-radius: 9px;
+  background: var(--surface, #fff);
+}
+.business-360-search input {
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+.business-360-priority {
+  width: 100%;
+  min-height: 40px;
+  padding: 0 10px;
+  border: 1px solid var(--border, #deded8);
+  border-radius: 9px;
+  background: var(--surface, #fff);
+  color: inherit;
+}
+.business-directory-groups {
+  max-height: min(70vh, 760px);
+  overflow: auto;
+  margin-top: 14px;
+  padding-right: 3px;
+}
+.business-industry-group {
+  border-bottom: 1px solid var(--border, #e6e6e1);
+}
+.business-industry-group summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 13px 3px;
+  cursor: pointer;
+  list-style: none;
+  font-size: 12px;
+  font-weight: 750;
+  text-transform: uppercase;
+  letter-spacing: .045em;
+}
+.business-industry-group summary::-webkit-details-marker {
+  display: none;
+}
+.business-industry-group summary strong {
+  color: var(--muted, #777);
+  font-size: 11px;
+}
+.business-directory-items {
+  display: grid;
+  gap: 5px;
+  padding: 0 0 10px;
+}
+.business-directory-item {
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr);
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 9px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.business-directory-item.active {
+  border-color: var(--border, #d9d9d0);
+  background: var(--surface-soft, #f4f4ef);
+}
+.business-directory-initial {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  background: var(--accent, #fdea2b);
+  color: #11110f;
+  font-weight: 800;
+}
+.business-directory-copy {
+  display: grid;
+  min-width: 0;
+  gap: 3px;
+}
+.business-directory-copy strong {
+  overflow: hidden;
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.business-directory-copy small {
+  overflow: hidden;
+  color: var(--muted, #777);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.business-360-detail {
+  display: grid;
+  min-width: 0;
+  gap: 14px;
+}
+.business-360-hero,
+.business-360-section {
+  min-width: 0;
+  padding: 20px;
+}
+.business-360-hero-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+.business-360-hero-top h2 {
+  margin: 7px 0 4px;
+  overflow-wrap: anywhere;
+  font-size: clamp(22px, 3vw, 30px);
+}
+.business-360-hero-top p {
+  margin: 0;
+  color: var(--muted, #777);
+  font-size: 12px;
+}
+.business-360-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 9px;
+  margin-top: 17px;
+}
+.business-360-stat-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 9px;
+  margin-top: 18px;
+}
+.business-360-stat-grid > div {
+  display: grid;
+  gap: 4px;
+  padding: 12px;
+  border: 1px solid var(--border, #e1e1da);
+  border-radius: 9px;
+}
+.business-360-stat-grid strong {
+  font-size: 20px;
+}
+.business-360-stat-grid span,
+.business-360-fields > div > span,
+.business-360-social-metrics span {
+  color: var(--muted, #777);
+  font-size: 9px;
+  font-weight: 750;
+  letter-spacing: .055em;
+}
+.business-360-section .panel-heading h3 {
+  margin: 5px 0 0;
+  font-size: 17px;
+}
+.business-360-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px 18px;
+}
+.business-360-fields > div {
+  display: grid;
+  min-width: 0;
+  gap: 5px;
+}
+.business-360-fields strong {
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.business-360-field-wide {
+  grid-column: 1 / -1;
+}
+.business-360-section .business-services-detail {
+  margin-top: 17px;
+}
+.business-360-record-list {
+  display: grid;
+  gap: 8px;
+}
+.business-360-record {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--border, #e3e3dc);
+  border-radius: 9px;
+}
+.business-360-record-main {
+  display: grid;
+  gap: 4px;
+}
+.business-360-record-main strong {
+  font-size: 13px;
+}
+.business-360-record-main small,
+.business-360-record-links,
+.business-360-social-card > small {
+  color: var(--muted, #777);
+  font-size: 11px;
+}
+.business-360-record-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.business-360-record-links a,
+.business-360-social-card > a {
+  color: inherit;
+  overflow-wrap: anywhere;
+}
+.business-360-social-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.business-360-social-card {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  padding: 13px;
+  border: 1px solid var(--border, #e3e3dc);
+  border-radius: 10px;
+}
+.business-360-social-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.business-360-social-card > a {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 700;
+}
+.business-360-social-metrics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 9px;
+}
+.business-360-social-metrics > div {
+  display: grid;
+  gap: 3px;
+}
+.business-360-social-metrics strong {
+  font-size: 17px;
+}
+.business-360-error {
+  overflow-wrap: anywhere;
+  color: #a33;
+}
+.business-360-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+.business-360-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.business-360-table th,
+.business-360-table td {
+  padding: 11px 10px;
+  border-bottom: 1px solid var(--border, #e5e5df);
+  text-align: left;
+  vertical-align: top;
+}
+.business-360-table th {
+  color: var(--muted, #777);
+  font-size: 9px;
+  letter-spacing: .05em;
+}
+.business-360-table td strong,
+.business-360-table td small {
+  display: block;
+}
+.business-360-table td small {
+  margin-top: 4px;
+  color: var(--muted, #777);
+  font-size: 10px;
+}
+.business-360-timeline {
+  display: grid;
+  gap: 0;
+}
+.business-360-timeline-item {
+  display: grid;
+  grid-template-columns: 13px minmax(0, 1fr);
+  gap: 10px;
+  padding: 0 0 16px;
+}
+.business-360-timeline-marker {
+  width: 9px;
+  height: 9px;
+  margin-top: 5px;
+  border: 2px solid var(--accent, #fdea2b);
+  border-radius: 50%;
+}
+.business-360-timeline-content {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border, #e5e5df);
+}
+.business-360-timeline-content > div {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.business-360-timeline-content > div strong {
+  font-size: 13px;
+}
+.business-360-timeline-content p,
+.business-360-timeline-content small {
+  margin: 0;
+  color: var(--muted, #777);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+.business-360-footnote {
+  margin: 0 2px 12px;
+  color: var(--muted, #777);
+  font-size: 11px;
+  line-height: 1.6;
+}
+.business-360-empty {
+  padding: 22px;
+}
+@media (max-width: 1050px) {
+  .business-360-layout {
+    grid-template-columns: minmax(230px, .8fr) minmax(0, 1.5fr);
+  }
+  .business-360-summary {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@media (max-width: 760px) {
+  .business-360-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .business-directory-panel {
+    position: static;
+  }
+  .business-directory-groups {
+    max-height: 380px;
+  }
+  .business-360-summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .business-360-stat-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .business-360-social-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 480px) {
+  .business-360-hero,
+  .business-360-section,
+  .business-directory-panel {
+    padding: 14px;
+  }
+  .business-360-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .business-360-field-wide {
+    grid-column: auto;
+  }
+  .business-360-hero-top {
+    flex-direction: column;
+  }
+  .business-360-table {
+    min-width: 620px;
+  }
+}
