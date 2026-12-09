@@ -1,5 +1,7 @@
 import { supabase } from "./lib/supabaseClient";
-import { useEffect, useState } from "react";
+import { useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { cached, invalidate } from "./lib/cache";
+import { SectionContext, SessionContext } from "./lib/contexts";
 import {
 ArrowRight,
   LayoutDashboard,
@@ -16,7 +18,6 @@ ArrowRight,
   ChartNoAxesCombined,
   Settings,
   Search,
-  Bell,
   Plus,
   ArrowUpRight,
   CheckCircle2,
@@ -40,14 +41,46 @@ const navigation = [
   { name: "Reports", icon: ChartNoAxesCombined },
 ];
 
+// Loads a section's data when it opens. On later visits it re-reads quietly from the
+// cache, so what is on screen (search, filters, selection) stays exactly as it was.
+function useSectionData(load) {
+  const { active } = useContext(SectionContext);
+  const latestLoad = useRef(load);
+  const hasLoaded = useRef(false);
+
+  useEffect(() => { latestLoad.current = load; });
+
+  useEffect(() => {
+    if (!active) return;
+    const quiet = hasLoaded.current;
+    hasLoaded.current = true;
+    Promise.resolve().then(() => latestLoad.current({ quiet }));
+  }, [active]);
+}
+
 function displayHubSpotValue(value, fallback = "Not set") {
   if (value === null || value === undefined || value === "") return fallback;
   if (Array.isArray(value)) return value.map((item) => displayHubSpotValue(item, "")).filter(Boolean).join(", ");
-  return String(value)
-    .replace(/[_-]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .replace(/\b\w/g, (letter) => letter.toUpperCase());
+  const text = String(value).trim();
+  // Only tidy HubSpot's internal codes (OPEN_DEAL, real_estate, lead). Text a person
+  // typed, such as "Short-form Videos", is shown exactly as stored.
+  if (!/^([A-Z0-9]+(_[A-Z0-9]+)*|[a-z0-9]+(_[a-z0-9]+)*)$/.test(text)) return text;
+  return text.toLowerCase().replace(/_/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+
+// Matches stored values back to the service catalogue, including names an earlier
+// version rewrote (for example "Short Form Videos" for "Short-form Videos").
+function canonicalService(value) {
+  const key = (text) => String(text).toLowerCase().replace(/[^a-z0-9]/g, "");
+  const names = serviceCatalog.flatMap((category) => category.groups.flatMap((group) => group.items));
+  return names.find((name) => key(name) === key(value)) || displayHubSpotValue(value);
+}
+
+function parseHubSpotDate(value) {
+  if (!value) return null;
+  // HubSpot sends ISO text ("2026-12-09T05:30:00Z") or milliseconds.
+  const date = new Date(/^\d+$/.test(String(value)) ? Number(value) : value);
+  return Number.isNaN(date.getTime()) ? null : date;
 }
 
 function splitHubSpotMultiValue(value) {
@@ -97,7 +130,7 @@ function mapHubSpotCompany(record) {
       phone: "Not set",
       email: "Not set",
     },
-    services: splitHubSpotMultiValue(properties.services_interested).map((item) => displayHubSpotValue(item)),
+    services: [...new Set(splitHubSpotMultiValue(properties.services_interested).map(canonicalService))],
     instagram: "Not connected",
     followers: "—",
     lastPost: "—",
@@ -105,52 +138,37 @@ function mapHubSpotCompany(record) {
   };
 }
 
-let hubSpotSyncCache = null;
-let hubSpotSyncPromise = null;
-
-async function syncHubSpotCompanies({ force = false } = {}) {
-  if (!force && hubSpotSyncCache) return hubSpotSyncCache;
-  if (!force && hubSpotSyncPromise) return hubSpotSyncPromise;
-
-  const syncPromise = (async () => {
-  const companies = [];
+async function fetchAllPages(action, field) {
+  const records = [];
   let after = null;
   let newlyRegistered = 0;
   let pageCount = 0;
 
-  // Pull all pages in bounded batches. The backend keeps the HubSpot key private
+  // Bounded to 20 pages of 100 records. The backend keeps the HubSpot key private
   // and assigns Pinbirds IDs in pb_record_registry.
   do {
-    const body = { action: "sync", limit: 100 };
-    if (after) body.after = after;
-
-    const { data, error } = await supabase.functions.invoke("hubspot-companies", { body });
-    if (error) throw new Error(error.message || "Unable to reach the HubSpot integration.");
-    if (!data?.success) throw new Error(data?.error || "HubSpot synchronization failed.");
-
-    if (Array.isArray(data.companies)) companies.push(...data.companies);
+    const data = await callCommandCenter(action, { limit: 100, ...(after ? { after } : {}) });
+    records.push(...(data[field] || []));
     newlyRegistered += Number(data.newlyRegistered || 0);
     after = data.paging?.next?.after || data.nextAfter || null;
     pageCount += 1;
   } while (after && pageCount < 20);
 
-  return {
-    companies: companies.map(mapHubSpotCompany),
-    newlyRegistered,
-    pageCount,
-    hasMore: Boolean(after),
-  };
-  })();
-
-  hubSpotSyncPromise = syncPromise;
-  try {
-    const result = await syncPromise;
-    hubSpotSyncCache = result;
-    return result;
-  } finally {
-    if (hubSpotSyncPromise === syncPromise) hubSpotSyncPromise = null;
-  }
+  return { records, newlyRegistered, pageCount, hasMore: Boolean(after) };
 }
+
+const byHubSpotId = (items) => new Map(items.map((item) => [String(item.hubspotId), item]));
+
+function syncHubSpotCompanies() {
+  return cached("companies", async () => {
+    const { records, ...page } = await fetchAllPages("sync", "companies");
+    return { companies: records.map(mapHubSpotCompany), ...page };
+  });
+}
+
+const fetchSocialProfiles = () => cached("social", () => callCommandCenter("socialList"));
+const fetchClients = () => cached("clients", () => callCommandCenter("clientList"));
+const fetchTeam = () => cached("team", () => callCommandCenter("teamList"));
 
 function mapHubSpotContact(record, companyByHubSpotId = new Map()) {
   const properties = record?.properties || {};
@@ -178,53 +196,15 @@ function mapHubSpotContact(record, companyByHubSpotId = new Map()) {
   };
 }
 
-let hubSpotContactsCache = null;
-let hubSpotContactsPromise = null;
-
-async function syncHubSpotContacts({ force = false } = {}) {
-  if (!force && hubSpotContactsCache) return hubSpotContactsCache;
-  if (!force && hubSpotContactsPromise) return hubSpotContactsPromise;
-
-  const syncPromise = (async () => {
-    const companyResult = await syncHubSpotCompanies({ force });
-    const companyByHubSpotId = new Map(
-      companyResult.companies.map((company) => [String(company.hubspotId), company])
-    );
-    const records = [];
-    let newlyRegistered = 0;
-    let after = null;
-    let pageCount = 0;
-
-    do {
-      const body = { action: "syncContacts", limit: 100 };
-      if (after) body.after = after;
-      const { data, error } = await supabase.functions.invoke("hubspot-companies", { body });
-      if (error) throw new Error(error.message || "Unable to reach the HubSpot Contacts integration.");
-      if (!data?.success) throw new Error(data?.error || "HubSpot Contacts synchronization failed.");
-
-      if (Array.isArray(data.contacts)) records.push(...data.contacts);
-      newlyRegistered += Number(data.newlyRegistered || 0);
-      after = data.paging?.next?.after || data.nextAfter || null;
-      pageCount += 1;
-    } while (after && pageCount < 20);
-
-    return {
-      contacts: records.map((record) => mapHubSpotContact(record, companyByHubSpotId)),
-      newlyRegistered,
-      pageCount,
-      hasMore: Boolean(after),
-      companies: companyResult.companies,
-    };
-  })();
-
-  hubSpotContactsPromise = syncPromise;
-  try {
-    const result = await syncPromise;
-    hubSpotContactsCache = result;
-    return result;
-  } finally {
-    if (hubSpotContactsPromise === syncPromise) hubSpotContactsPromise = null;
-  }
+function syncHubSpotContacts() {
+  return cached("contacts", async () => {
+    const [{ companies }, { records, ...page }] = await Promise.all([
+      syncHubSpotCompanies(),
+      fetchAllPages("syncContacts", "contacts"),
+    ]);
+    const companyMap = byHubSpotId(companies);
+    return { contacts: records.map((record) => mapHubSpotContact(record, companyMap)), companies, ...page };
+  });
 }
 
 
@@ -276,76 +256,36 @@ function mapHubSpotDeal(record, companyByHubSpotId, contactByHubSpotId, pipeline
   };
 }
 
-let hubSpotDealsCache = null;
-let hubSpotDealsPromise = null;
-
-async function syncHubSpotDeals({ force = false } = {}) {
-  if (!force && hubSpotDealsCache) return hubSpotDealsCache;
-  if (!force && hubSpotDealsPromise) return hubSpotDealsPromise;
-
-  const syncPromise = (async () => {
-    const [companyResult, contactResult, metadataResponse] = await Promise.all([
-      syncHubSpotCompanies({ force }),
-      syncHubSpotContacts({ force }),
-      supabase.functions.invoke('hubspot-companies', { body: { action: 'dealMetadata' } }),
+function syncHubSpotDeals() {
+  return cached("deals", async () => {
+    const [{ companies }, { contacts }, metadata, { records, ...page }] = await Promise.all([
+      syncHubSpotCompanies(),
+      syncHubSpotContacts(),
+      callCommandCenter("dealMetadata"),
+      fetchAllPages("syncDeals", "deals"),
     ]);
-
-    if (metadataResponse.error) {
-      throw new Error(metadataResponse.error.message || 'Unable to load HubSpot deal pipelines.');
-    }
-    if (!metadataResponse.data?.success) {
-      throw new Error(metadataResponse.data?.error || 'HubSpot deal pipeline lookup failed.');
-    }
-
-    const pipelines = metadataResponse.data.pipelines || [];
+    const pipelines = metadata.pipelines || [];
     const pipelineById = new Map(pipelines.map((pipeline) => [String(pipeline.id), pipeline]));
-    const companyByHubSpotId = new Map(
-      companyResult.companies.map((company) => [String(company.hubspotId), company]),
-    );
-    const contactByHubSpotId = new Map(
-      contactResult.contacts.map((contact) => [String(contact.hubspotId), contact]),
-    );
-
-    const records = [];
-    let newlyRegistered = 0;
-    let after = null;
-    let pageCount = 0;
-    do {
-      const body = { action: 'syncDeals', limit: 100 };
-      if (after) body.after = after;
-      const { data, error } = await supabase.functions.invoke('hubspot-companies', { body });
-      if (error) throw new Error(error.message || 'Unable to reach the HubSpot Deals integration.');
-      if (!data?.success) throw new Error(data?.error || 'HubSpot Deals synchronization failed.');
-      if (Array.isArray(data.deals)) records.push(...data.deals);
-      newlyRegistered += Number(data.newlyRegistered || 0);
-      after = data.paging?.next?.after || data.nextAfter || null;
-      pageCount += 1;
-    } while (after && pageCount < 20);
+    const companyMap = byHubSpotId(companies);
+    const contactMap = byHubSpotId(contacts);
 
     return {
-      deals: records.map((record) => mapHubSpotDeal(record, companyByHubSpotId, contactByHubSpotId, pipelineById)),
-      contacts: contactResult.contacts,
+      deals: records.map((record) => mapHubSpotDeal(record, companyMap, contactMap, pipelineById)),
+      contacts,
       pipelines,
-      newlyRegistered,
-      pageCount,
-      hasMore: Boolean(after),
+      ...page,
     };
-  })();
-
-  hubSpotDealsPromise = syncPromise;
-  try {
-    const result = await syncPromise;
-    hubSpotDealsCache = result;
-    return result;
-  } finally {
-    if (hubSpotDealsPromise === syncPromise) hubSpotDealsPromise = null;
-  }
+  });
 }
+
+// Anything not listed here changes data, so the cache is dropped afterwards.
+const READ_ACTIONS = new Set(["sync", "syncContacts", "syncDeals", "syncActivities", "dealMetadata", "socialList", "clientList", "teamList"]);
 
 async function callCommandCenter(action, payload = {}) {
   const { data, error } = await supabase.functions.invoke("hubspot-companies", {
     body: { action, ...payload },
   });
+  if (!READ_ACTIONS.has(action)) invalidate();
 
   if (error) {
     let backendMessage = "";
@@ -362,7 +302,7 @@ async function callCommandCenter(action, payload = {}) {
           details?.message ||
           details?.msg ||
           (details ? JSON.stringify(details) : "");
-      } catch (_) {
+      } catch {
         // The response may not contain JSON; fall back to the SDK message.
       }
     }
@@ -378,42 +318,24 @@ async function callCommandCenter(action, payload = {}) {
 
   return data;
 }
-async function syncHubSpotActivities({
-  force = false,
-  deals = [],
-  companyResult: suppliedCompanyResult = null,
-  contactResult: suppliedContactResult = null,
-} = {}) {
-  const [companyResult, contactResult] = await Promise.all([
-    suppliedCompanyResult || syncHubSpotCompanies({ force }),
-    suppliedContactResult || syncHubSpotContacts({ force }),
-  ]);
-  const records = [];
-  let newlyRegistered = 0;
-  let cursor = null;
-  let pageCount = 0;
-  do {
-    const result = await callCommandCenter("syncActivities", {
-      limit: 100,
-      ...(cursor ? { after: cursor } : {}),
-    });
-    records.push(...(result.activities || []));
-    newlyRegistered += Number(result.newlyRegistered || 0);
-    cursor = result.paging?.next?.after || null;
-    pageCount += 1;
-  } while (cursor && pageCount < 20);
+function syncHubSpotActivities() {
+  return cached("activities", async () => {
+    const [{ companies }, { contacts }, { records, ...page }] = await Promise.all([
+      syncHubSpotCompanies(),
+      syncHubSpotContacts(),
+      fetchAllPages("syncActivities", "activities"),
+    ]);
+    // Deal names are a bonus: a deals problem must not hide the follow-ups.
+    const deals = await syncHubSpotDeals().then((result) => result.deals, () => []);
+    const companyMap = byHubSpotId(companies);
+    const contactMap = byHubSpotId(contacts);
+    const dealMap = byHubSpotId(deals);
+    const activities = records
+      .map((record) => mapHubSpotActivity(record, companyMap, contactMap, dealMap))
+      .sort((a, b) => (a.dueDate || "9999-12-31").localeCompare(b.dueDate || "9999-12-31"));
 
-  const companyByHubSpotId = new Map(companyResult.companies.map((item) => [String(item.hubspotId), item]));
-  const contactByHubSpotId = new Map(contactResult.contacts.map((item) => [String(item.hubspotId), item]));
-  const dealByHubSpotId = new Map(deals.map((item) => [String(item.hubspotId), item]));
-  return {
-    activities: records.map((record) => mapHubSpotActivity(record, companyByHubSpotId, contactByHubSpotId, dealByHubSpotId)),
-    newlyRegistered,
-    pageCount,
-    hasMore: Boolean(cursor),
-    companies: companyResult.companies,
-    contacts: contactResult.contacts,
-  };
+    return { activities, companies, contacts, ...page };
+  });
 }
 
 function formatINR(value) {
@@ -430,38 +352,31 @@ function Dashboard() {
   const [refreshing, setRefreshing] = useState(false);
   const [errors, setErrors] = useState([]);
 
-  async function load(showRefresh = false) {
-    if (showRefresh) setRefreshing(true); else setLoading(true);
-    setErrors([]);
+  async function load({ quiet = false, refresh = false } = {}) {
+    if (refresh) { invalidate(); setRefreshing(true); }
+    else if (!quiet) setLoading(true);
     const tasks = await Promise.allSettled([
-      syncHubSpotCompanies({ force: showRefresh }),
-      syncHubSpotContacts({ force: showRefresh }),
-      syncHubSpotDeals({ force: showRefresh }),
-      syncHubSpotActivities({ force: showRefresh }),
-      callCommandCenter("clientList"),
+      syncHubSpotCompanies(),
+      syncHubSpotContacts(),
+      syncHubSpotDeals(),
+      syncHubSpotActivities(),
+      fetchClients(),
     ]);
-    const next = { companies: [], contacts: [], deals: [], activities: [], clients: [] };
+    const next = {};
     const nextErrors = [];
     const keys = ["companies", "contacts", "deals", "activities", "clients"];
     tasks.forEach((result, index) => {
-      if (result.status === "rejected") {
-        nextErrors.push(`${keys[index]}: ${result.reason?.message || "could not load"}`);
-        return;
-      }
-      const value = result.value;
-      if (index === 0) next.companies = value.companies || [];
-      if (index === 1) next.contacts = value.contacts || [];
-      if (index === 2) next.deals = value.deals || [];
-      if (index === 3) next.activities = value.activities || [];
-      if (index === 4) next.clients = value.clients || [];
+      const key = keys[index];
+      if (result.status === "rejected") nextErrors.push(`${key}: ${result.reason?.message || "could not load"}`);
+      else next[key] = result.value[key] || [];
     });
-    setData(next);
+    setData((previous) => ({ ...previous, ...next }));
     setErrors(nextErrors);
     setLoading(false);
     setRefreshing(false);
   }
 
-  useEffect(() => { Promise.resolve().then(() => load(false)); }, []);
+  useSectionData(load);
 
   const openDeals = data.deals.filter((deal) => !deal.stageClosed && !["Closed Won", "Closed Lost"].includes(deal.stage));
   const openValue = openDeals.reduce((sum, deal) => sum + Number(deal.amount || 0), 0);
@@ -484,7 +399,7 @@ function Dashboard() {
     <div className="page-content">
       <div className="page-heading">
         <div><div className="eyebrow">SECTION 01 / LIVE OVERVIEW</div><h1>Agency overview<span>.</span></h1><p>Live CRM records and Pinbirds operational data.</p></div>
-        <div className="heading-actions"><span className="panel-tag">{errors.length ? "PARTIAL SYNC" : loading ? "CONNECTING" : "LIVE DATA"}</span><button className="button-secondary" onClick={() => load(true)} disabled={loading || refreshing}>{refreshing ? "Refreshing…" : "Refresh all data"}</button></div>
+        <div className="heading-actions"><span className="panel-tag">{errors.length ? "PARTIAL SYNC" : loading ? "CONNECTING" : "LIVE DATA"}</span><button className="button-secondary" onClick={() => load({ refresh: true })} disabled={loading || refreshing}>{refreshing ? "Refreshing…" : "Refresh all data"}</button></div>
       </div>
       {errors.length > 0 && <div className="integration-alert" role="alert">Some integrations could not load: {errors.join(" · ")}</div>}
       <div className="metrics-grid">
@@ -512,8 +427,9 @@ function CallingWorkspace() {
   const [showForm, setShowForm] = useState(false);
   const [form, setForm] = useState({ contactHubSpotId: "", subject: "Call follow-up", dueDate: getActivityDateOffset(1), notes: "" });
 
-  async function load() {
-    setLoading(true); setError("");
+  async function load({ quiet = false } = {}) {
+    if (!quiet) setLoading(true);
+    setError("");
     try {
       const [companyResult, contactResult] = await Promise.all([syncHubSpotCompanies(), syncHubSpotContacts()]);
       setCompanies(companyResult.companies); setContacts(contactResult.contacts);
@@ -521,7 +437,7 @@ function CallingWorkspace() {
     } catch (err) { setError(err.message || "Could not load HubSpot prospect queue."); }
     finally { setLoading(false); }
   }
-  useEffect(() => { Promise.resolve().then(() => load()); }, []);
+  useSectionData(load);
   const selected = companies.find((item) => item.hubspotId === selectedId) || null;
   const linkedContacts = selected ? contacts.filter((contact) => contact.companyHubSpotId === selected.hubspotId) : [];
   const filtered = companies.filter((item) => `${item.name} ${item.industry} ${item.city} ${item.phone}`.toLowerCase().includes(search.toLowerCase()));
@@ -534,7 +450,7 @@ function CallingWorkspace() {
     } catch (err) { setError(err.message || "Could not create follow-up."); }
   }
 
-  return <div className="page-content calling-page"><div className="page-heading"><div><div className="eyebrow">SECTION 02 / SALES OPERATIONS</div><h1>Calling Workspace<span>.</span></h1><p>Call real HubSpot prospects and schedule the next action.</p></div><button className="button-secondary" onClick={() => load()} disabled={loading}>{loading ? "Loading…" : "Refresh prospects"}</button></div>
+  return <div className="page-content calling-page"><div className="page-heading"><div><div className="eyebrow">SECTION 02 / SALES OPERATIONS</div><h1>Calling Workspace<span>.</span></h1><p>Call real HubSpot prospects and schedule the next action.</p></div><button className="button-secondary" onClick={() => { invalidate(); load(); }} disabled={loading}>{loading ? "Loading…" : "Refresh prospects"}</button></div>
     {error && <div className="integration-alert" role="alert">{error}</div>}{message && <div className="integration-success" role="status">{message}</div>}
     <div className="calling-layout"><section className="panel prospect-queue"><div className="panel-heading"><div><span className="eyebrow">HUBSPOT PROSPECTS</span><h2>Calling queue</h2></div><span className="queue-count">{filtered.length}</span></div><div className="queue-search"><Search size={16}/><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search live companies…"/></div><div className="prospect-list">{filtered.map((company) => <button key={company.hubspotId} className={`prospect-row ${selectedId === company.hubspotId ? "selected" : ""}`} onClick={() => setSelectedId(company.hubspotId)}><div className="prospect-initial">{company.name.charAt(0)}</div><div className="prospect-info"><strong>{company.name}</strong><span>{company.industry}</span><small>{company.city}</small><div className="prospect-meta"><span>{company.status}</span><span className={`priority ${(company.priority || "unassigned").toLowerCase()}`}>{company.priority}</span></div></div></button>)}{!loading && filtered.length === 0 && <p className="empty-message">No matching HubSpot companies.</p>}</div></section>
       <section className="panel business-intelligence">{selected ? <><div className="eyebrow">LIVE BUSINESS RECORD</div><div className="business-title"><div><h2>{selected.name}</h2><p>{selected.subIndustry} · {selected.city}</p></div><span className="panel-tag">{selected.pbId}</span></div><div className="business-facts"><div><span>INDUSTRY</span><strong>{selected.industry}</strong></div><div><span>PHONE</span><strong>{selected.phone || "Not set"}</strong></div><div><span>WEBSITE</span><strong>{selected.website || "Not set"}</strong></div><div><span>PRIORITY</span><strong>{selected.priority}</strong></div><div><span>LEAD STATUS</span><strong>{selected.status}</strong></div></div><h3>Associated contacts</h3>{linkedContacts.length ? linkedContacts.map((contact) => <div className="cc-contact-row" key={contact.hubspotId}><strong>{`${contact.firstName} ${contact.lastName}`.trim() || contact.email || "Contact"}</strong><span>{contact.jobTitle || "Role not set"}</span><span>{contact.phone || "Phone not set"}</span>{contact.phone && <a href={`tel:${contact.phone.replace(/[^+\d]/g, "")}`}>Call</a>}</div>) : <p className="empty-message">No associated HubSpot contacts found.</p>}<div className="business-form-actions"><a className="button-secondary" href={selected.phone && selected.phone !== "Not set" ? `tel:${selected.phone.replace(/[^+\d]/g, "")}` : undefined}>Call business</a><button className="button-primary" onClick={() => setShowForm(true)}>Schedule follow-up</button></div></> : <p className="empty-message">{loading ? "Loading live prospects…" : "Select a company from the calling queue."}</p>}</section></div>
@@ -557,31 +473,19 @@ function Businesses() {
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState("");
 
-  async function loadBusinessWorkspace({ showRefresh = false } = {}) {
-    if (showRefresh) setRefreshing(true);
-    else setLoading(true);
+  async function loadBusinessWorkspace({ showRefresh = false, quiet = false } = {}) {
+    if (showRefresh) { invalidate(); setRefreshing(true); }
+    else if (!quiet) setLoading(true);
     setError("");
-
-    // Refresh the underlying shared caches. Data is still created/edited in
-    // each original section; this page only assembles it into one profile.
-    hubSpotSyncCache = null;
-    hubSpotSyncPromise = null;
-    hubSpotContactsCache = null;
-    hubSpotContactsPromise = null;
-    hubSpotDealsCache = null;
-    hubSpotDealsPromise = null;
 
     const errors = [];
     try {
-      // Load in dependency order so contacts/deals/activities share the same
-      // current company and contact maps without issuing redundant requests.
-      const companyResult = await syncHubSpotCompanies({ force: true });
-      const contactResult = await syncHubSpotContacts();
+      const [companyResult, contactResult] = await Promise.all([syncHubSpotCompanies(), syncHubSpotContacts()]);
 
       const [dealResultSettled, socialResultSettled, clientResultSettled] = await Promise.allSettled([
         syncHubSpotDeals(),
-        callCommandCenter("socialList"),
-        callCommandCenter("clientList"),
+        fetchSocialProfiles(),
+        fetchClients(),
       ]);
 
       const dealResult = dealResultSettled.status === "fulfilled" ? dealResultSettled.value : null;
@@ -594,11 +498,7 @@ function Businesses() {
 
       let activityResult = null;
       try {
-        activityResult = await syncHubSpotActivities({
-          deals: dealResult?.deals || [],
-          companyResult,
-          contactResult,
-        });
+        activityResult = await syncHubSpotActivities();
       } catch (activityError) {
         errors.push("Activities: " + (activityError.message || "could not load"));
       }
@@ -621,9 +521,7 @@ function Businesses() {
     }
   }
 
-  useEffect(() => {
-    Promise.resolve().then(() => loadBusinessWorkspace());
-  }, []);
+  useSectionData(loadBusinessWorkspace);
 
   const filteredBusinesses = businesses.filter((business) => {
     const searchable = [
@@ -954,20 +852,20 @@ function Contacts() {
     whatsapp: "",
   });
 
-  async function loadContacts({ showRefresh = false } = {}) {
-    if (showRefresh) setRefreshing(true);
-    else setLoading(true);
+  async function loadContacts({ showRefresh = false, quiet = false } = {}) {
+    if (showRefresh) { invalidate(); setRefreshing(true); }
+    else if (!quiet) setLoading(true);
     setError("");
-    setSyncMessage("");
+    if (!quiet) setSyncMessage("");
 
     try {
-      const result = await syncHubSpotContacts({ force: showRefresh });
+      const result = await syncHubSpotContacts();
       setContacts(result.contacts);
       setCompanies(result.companies);
       setSelectedId((current) => result.contacts.some((contact) => contact.id === current)
         ? current
         : (result.contacts[0]?.id || ""));
-      setSyncMessage(
+      if (!quiet) setSyncMessage(
         `${result.contacts.length} live HubSpot contacts loaded · ${result.newlyRegistered} new Pinbirds IDs assigned` +
         (result.hasMore ? " · First 2,000 records loaded" : "")
       );
@@ -980,27 +878,7 @@ function Contacts() {
     }
   }
 
-  useEffect(() => {
-    let active = true;
-    syncHubSpotContacts()
-      .then((result) => {
-        if (!active) return;
-        setContacts(result.contacts);
-        setCompanies(result.companies);
-        setSelectedId(result.contacts[0]?.id || "");
-        setSyncMessage(
-          `${result.contacts.length} live HubSpot contacts loaded · ${result.newlyRegistered} new Pinbirds IDs assigned` +
-          (result.hasMore ? " · First 2,000 records loaded" : "")
-        );
-      })
-      .catch((loadError) => {
-        if (!active) return;
-        console.error("Contacts HubSpot sync failed:", loadError);
-        setError(loadError.message || "Could not load HubSpot contacts.");
-      })
-      .finally(() => { if (active) setLoading(false); });
-    return () => { active = false; };
-  }, []);
+  useSectionData(loadContacts);
 
   const selectedContact = contacts.find((contact) => contact.id === selectedId) || null;
   const filteredContacts = contacts.filter((contact) => {
@@ -1045,21 +923,8 @@ function Contacts() {
     });
 
     try {
-      const { data, error: invokeError } = await supabase.functions.invoke("hubspot-companies", {
-        body: {
-          action: "createContact",
-          properties,
-          companyId: company?.hubspotId || "",
-        },
-      });
-      if (invokeError) throw new Error(invokeError.message || "Could not create the HubSpot contact.");
-      if (!data?.success) throw new Error(data?.error || "HubSpot contact creation failed.");
-
-      hubSpotContactsCache = null;
-      hubSpotContactsPromise = null;
-      hubSpotSyncCache = null;
-      hubSpotSyncPromise = null;
-      const refreshed = await syncHubSpotContacts({ force: true });
+      const data = await callCommandCenter("createContact", { properties, companyId: company?.hubspotId || "" });
+      const refreshed = await syncHubSpotContacts();
       setContacts(refreshed.contacts);
       setCompanies(refreshed.companies);
       const createdId = String(data.contact?.id || "");
@@ -1218,16 +1083,17 @@ function SocialIntelligence() {
   const [showForm, setShowForm] = useState(false);
   const [form, setForm] = useState({ companyHubSpotId: "", platform: "Instagram", username: "", profileUrl: "" });
 
-  async function load() {
-    setLoading(true); setError("");
+  async function load({ quiet = false } = {}) {
+    if (!quiet) setLoading(true);
+    setError("");
     try {
-      const [companyResult, socialResult] = await Promise.all([syncHubSpotCompanies(), callCommandCenter("socialList")]);
+      const [companyResult, socialResult] = await Promise.all([syncHubSpotCompanies(), fetchSocialProfiles()]);
       setCompanies(companyResult.companies || []); setProfiles(socialResult.profiles || []);
       setForm((current) => ({ ...current, companyHubSpotId: current.companyHubSpotId || companyResult.companies[0]?.hubspotId || "" }));
     } catch (err) { setError(err.message || "Social Intelligence could not load."); }
     finally { setLoading(false); }
   }
-  useEffect(() => { Promise.resolve().then(() => load()); }, []);
+  useSectionData(load);
   const visible = profiles.filter((profile) => `${profile.company_name} ${profile.username} ${profile.platform}`.toLowerCase().includes(search.toLowerCase()) && (platform === "All" || profile.platform === platform));
 
   async function saveProfile(event) {
@@ -1238,7 +1104,7 @@ function SocialIntelligence() {
       await callCommandCenter("socialUpsert", { ...form, companyName: company.name, companyPbId: company.pbId });
       setMessage("Social profile saved to Supabase."); setShowForm(false);
       setForm({ companyHubSpotId: company.hubspotId, platform: "Instagram", username: "", profileUrl: "" });
-      await load();
+      await load({ quiet: true });
     } catch (err) { setError(err.message || "Could not save profile."); }
     finally { setSaving(false); }
   }
@@ -1256,7 +1122,7 @@ function SocialIntelligence() {
       await callCommandCenter(action, { profileId: profile.id, username: profile.username, profileUrl: profile.profile_url });
       const label = profile.platform === "YouTube" ? "YouTube channel metrics" : `${profile.platform} metrics`;
       setMessage(`${label} refreshed for @${profile.username}.`);
-      await load();
+      await load({ quiet: true });
     } catch (err) { setError(err.message || `${profile.platform} sync failed.`); }
     finally { setSaving(false); }
   }
@@ -1264,7 +1130,7 @@ function SocialIntelligence() {
   async function deleteProfile(profile) {
     if (!window.confirm(`Remove @${profile.username} from Social Intelligence?`)) return;
     setSaving(true); setError("");
-    try { await callCommandCenter("socialDelete", { profileId: profile.id }); await load(); setMessage("Social profile removed."); }
+    try { await callCommandCenter("socialDelete", { profileId: profile.id }); await load({ quiet: true }); setMessage("Social profile removed."); }
     catch (err) { setError(err.message || "Could not remove profile."); }
     finally { setSaving(false); }
   }
@@ -1273,7 +1139,7 @@ function SocialIntelligence() {
   const syncable = (item) => ["Instagram", "Facebook", "YouTube"].includes(item.platform);
 
   return <div className="page-content social-page">
-    <div className="page-heading"><div><div className="eyebrow">SECTION 05 / DIGITAL RESEARCH</div><h1>Social Intelligence<span>.</span></h1><p>Cross-platform public metrics and client performance snapshots.</p></div><div className="heading-actions"><button className="button-secondary" onClick={() => load()} disabled={loading || saving}>Refresh</button><button className="button-primary" onClick={() => setShowForm(true)}><Plus size={15}/> Add profile</button></div></div>
+    <div className="page-heading"><div><div className="eyebrow">SECTION 05 / DIGITAL RESEARCH</div><h1>Social Intelligence<span>.</span></h1><p>Cross-platform public metrics and client performance snapshots.</p></div><div className="heading-actions"><button className="button-secondary" onClick={() => { invalidate(); load(); }} disabled={loading || saving}>Refresh</button><button className="button-primary" onClick={() => setShowForm(true)}><Plus size={15}/> Add profile</button></div></div>
     <div className="social-summary">
       <div className="business-summary-card"><span>TOTAL PROFILES</span><strong>{profiles.length}</strong></div>
       <div className="business-summary-card"><span>INSTAGRAM</span><strong>{profiles.filter((item) => item.platform === "Instagram").length}</strong></div>
@@ -1388,15 +1254,15 @@ function IndustryIntelligence() {
   const [selectedIndustry, setSelectedIndustry] = useState("Healthcare");
   const [selectedSubIndustry, setSelectedSubIndustry] = useState(null);
   const [search, setSearch] = useState("");
-  async function load() { setLoading(true); setError(""); try { const result = await syncHubSpotCompanies({ force: true }); setCompanies(result.companies || []); } catch (err) { setError(err.message || "Unable to load HubSpot companies."); } finally { setLoading(false); } }
-  useEffect(() => { Promise.resolve().then(() => load()); }, []);
+  async function load({ quiet = false } = {}) { if (!quiet) setLoading(true); setError(""); try { const result = await syncHubSpotCompanies(); setCompanies(result.companies || []); } catch (err) { setError(err.message || "Unable to load HubSpot companies."); } finally { setLoading(false); } }
+  useSectionData(load);
   const normalize = (value) => String(value || "").toLowerCase().replace(/[^a-z0-9]/g, "");
   const selectedCategory = industryCatalog.find((item) => item.name === selectedIndustry);
   const matchesIndustry = (company, industry) => { const a = normalize(company.industry); const b = normalize(industry.name); return a.includes(b) || b.includes(a) || (b === "healthcare" && a.includes("health")); };
   const matchingIndustries = industryCatalog.filter((item) => `${item.name} ${item.subIndustries.join(" ")}`.toLowerCase().includes(search.toLowerCase()));
   const industryCompanies = companies.filter((company) => selectedCategory && matchesIndustry(company, selectedCategory));
   const matchingBusinesses = industryCompanies.filter((company) => !selectedSubIndustry || normalize(company.subIndustry).includes(normalize(selectedSubIndustry)) || normalize(selectedSubIndustry).includes(normalize(company.subIndustry)));
-  return <div className="page-content industry-page"><div className="page-heading"><div><div className="eyebrow">SECTION 06 / MARKET CLASSIFICATION</div><h1>Industry Intelligence<span>.</span></h1><p>Explore live HubSpot businesses by industry and sub-industry.</p></div><button className="button-secondary" onClick={load} disabled={loading}>Refresh companies</button></div>
+  return <div className="page-content industry-page"><div className="page-heading"><div><div className="eyebrow">SECTION 06 / MARKET CLASSIFICATION</div><h1>Industry Intelligence<span>.</span></h1><p>Explore live HubSpot businesses by industry and sub-industry.</p></div><button className="button-secondary" onClick={() => { invalidate(); load(); }} disabled={loading}>Refresh companies</button></div>
     {error && <div className="integration-alert" role="alert">{error}</div>}<div className="industry-overview"><div className="industry-overview-card"><span>INDUSTRY CATEGORIES</span><strong>{industryCatalog.length}</strong><small>Pinbirds target markets</small></div><div className="industry-overview-card"><span>SUB-INDUSTRIES</span><strong>{industryCatalog.reduce((sum, item) => sum + item.subIndustries.length, 0)}</strong><small>Classification directory</small></div><div className="industry-overview-card"><span>LIVE HUBSPOT COMPANIES</span><strong>{loading ? "—" : companies.length}</strong><small>Actual CRM records</small></div></div>
     <section className="panel industry-directory"><div className="panel-heading"><div><span className="eyebrow">MARKET DIRECTORY</span><h2>Choose an industry</h2></div></div><div className="industry-search"><Search size={16}/><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search industries or sub-industries…"/></div><div className="industry-card-grid">{matchingIndustries.map((industry) => <button key={industry.name} className={`industry-select-card ${selectedIndustry === industry.name ? "industry-selected" : ""}`} onClick={() => { setSelectedIndustry(industry.name); setSelectedSubIndustry(null); }}><div className="industry-card-top"><span className="industry-card-number">{String(industryCatalog.indexOf(industry) + 1).padStart(2, "0")}</span><Network size={19}/></div><strong>{industry.name}</strong><p>{industry.description}</p><div className="industry-card-bottom"><span>{industry.subIndustries.length} sub-industries</span><span>{companies.filter((company) => matchesIndustry(company, industry)).length} live companies</span></div></button>)}</div></section>
     {selectedCategory && <section className="industry-detail-layout"><div className="panel subindustry-panel"><div className="panel-heading"><div><span className="eyebrow">SELECTED MARKET</span><h2>{selectedCategory.name}</h2></div><span className="queue-count">{selectedCategory.subIndustries.length}</span></div><p className="industry-description">{selectedCategory.description}</p><div className="subindustry-list">{selectedCategory.subIndustries.map((sub, index) => { const count = industryCompanies.filter((company) => normalize(company.subIndustry).includes(normalize(sub)) || normalize(sub).includes(normalize(company.subIndustry))).length; return <button key={sub} className={`subindustry-item ${selectedSubIndustry === sub ? "subindustry-selected" : ""}`} onClick={() => setSelectedSubIndustry(selectedSubIndustry === sub ? null : sub)}><span className="subindustry-index">{String(index + 1).padStart(2, "0")}</span><span className="subindustry-name">{sub}</span><span className="subindustry-count">{count} companies</span><ArrowRight size={15}/></button>; })}</div></div><div className="panel industry-business-panel"><div className="panel-heading"><div><span className="eyebrow">LIVE HUBSPOT DIRECTORY</span><h2>{selectedSubIndustry || selectedCategory.name}</h2></div><span className="queue-count">{matchingBusinesses.length}</span></div>{matchingBusinesses.length ? matchingBusinesses.map((company) => <div className="industry-business-item" key={company.hubspotId}><div><strong>{company.name}</strong><span>{company.city}</span><small>{company.subIndustry}</small></div><span className="panel-tag">{company.pbId}</span></div>) : <div className="empty-message">{loading ? "Loading companies…" : "No live HubSpot companies match this category yet."}</div>}</div></section>}
@@ -1605,19 +1471,18 @@ function Services() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
-  async function load() { setLoading(true); setError(""); try { const result = await syncHubSpotCompanies({ force: true }); const list = result.companies || []; const chosen = list.find((item) => item.hubspotId === companyId) || list[0] || null; setCompanies(list); setCompanyId(chosen?.hubspotId || ""); setSelectedServices(chosen?.services || []); } catch (err) { setError(err.message || "Could not load companies."); } finally { setLoading(false); } }
-  // The load routine is intentionally executed once when this screen mounts.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  useEffect(() => { Promise.resolve().then(() => load()); }, []);
+  const unsaved = useRef(false);
+  async function load({ quiet = false } = {}) { if (!quiet) setLoading(true); setError(""); try { const result = await syncHubSpotCompanies(); const list = result.companies || []; const chosen = list.find((item) => item.hubspotId === companyId) || list[0] || null; setCompanies(list); setCompanyId(chosen?.hubspotId || ""); if (!unsaved.current) setSelectedServices(chosen?.services || []); } catch (err) { setError(err.message || "Could not load companies."); } finally { setLoading(false); } }
+  useSectionData(load);
   const company = companies.find((item) => item.hubspotId === companyId) || null;
   const currentCategory = serviceCatalog.find((item) => item.name === selectedCategory) || serviceCatalog[0];
   const filteredCategories = serviceCatalog.filter((category) => `${category.name} ${category.groups.flatMap((group) => group.items).join(" ")}`.toLowerCase().includes(search.toLowerCase()));
-  function toggleService(service) { setSelectedServices((previous) => previous.includes(service) ? previous.filter((item) => item !== service) : [...previous, service]); }
-  async function saveServices() { if (!company) return; setSaving(true); setError(""); setMessage(""); try { await callCommandCenter("updateCompanyServices", { hubspotId: company.hubspotId, services: selectedServices }); setMessage(`Saved ${selectedServices.length} services to ${company.name} in HubSpot.`); await load(); } catch (err) { setError(err.message || "Could not save services to HubSpot."); } finally { setSaving(false); } }
+  function toggleService(service) { unsaved.current = true; setSelectedServices((previous) => previous.includes(service) ? previous.filter((item) => item !== service) : [...previous, service]); }
+  async function saveServices() { if (!company) return; setSaving(true); setError(""); setMessage(""); try { await callCommandCenter("updateCompanyServices", { hubspotId: company.hubspotId, services: selectedServices }); setMessage(`Saved ${selectedServices.length} services to ${company.name} in HubSpot.`); unsaved.current = false; await load({ quiet: true }); } catch (err) { setError(err.message || "Could not save services to HubSpot."); } finally { setSaving(false); } }
   const matchingItems = currentCategory.groups.map((group) => ({ ...group, items: group.items.filter((item) => `${currentCategory.name} ${item}`.toLowerCase().includes(search.toLowerCase())) })).filter((group) => group.items.length);
-  return <div className="page-content services-page"><div className="page-heading"><div><div className="eyebrow">SECTION 07 / SERVICE CATALOGUE</div><h1>Services<span>.</span></h1><p>Choose services for a real company and save them to its HubSpot record.</p></div><button className="button-secondary" onClick={load} disabled={loading}>Refresh companies</button></div>
+  return <div className="page-content services-page"><div className="page-heading"><div><div className="eyebrow">SECTION 07 / SERVICE CATALOGUE</div><h1>Services<span>.</span></h1><p>Choose services for a real company and save them to its HubSpot record.</p></div><button className="button-secondary" onClick={() => { unsaved.current = false; invalidate(); load(); }} disabled={loading}>Refresh companies</button></div>
     {error && <div className="integration-alert" role="alert">{error}</div>}{message && <div className="integration-success" role="status">{message}</div>}
-    <div className="cc-toolbar cc-service-toolbar"><label>HubSpot company<select value={companyId} onChange={(event) => { const nextId = event.target.value; setCompanyId(nextId); const nextCompany = companies.find((item) => item.hubspotId === nextId); setSelectedServices(nextCompany?.services || []); }}><option value="">Select company</option>{companies.map((item) => <option key={item.hubspotId} value={item.hubspotId}>{item.name}</option>)}</select></label><div><span className="eyebrow">SELECTED SERVICES</span><strong>{selectedServices.length}</strong></div><button className="button-primary" onClick={saveServices} disabled={!company || saving}>{saving ? "Saving…" : "Save to HubSpot"}</button></div>
+    <div className="cc-toolbar cc-service-toolbar"><label>HubSpot company<select value={companyId} onChange={(event) => { const nextId = event.target.value; unsaved.current = false; setCompanyId(nextId); const nextCompany = companies.find((item) => item.hubspotId === nextId); setSelectedServices(nextCompany?.services || []); }}><option value="">Select company</option>{companies.map((item) => <option key={item.hubspotId} value={item.hubspotId}>{item.name}</option>)}</select></label><div><span className="eyebrow">SELECTED SERVICES</span><strong>{selectedServices.length}</strong></div><button className="button-primary" onClick={saveServices} disabled={!company || saving}>{saving ? "Saving…" : "Save to HubSpot"}</button></div>
     <div className="services-search"><Search size={17}/><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search service categories or deliverables…"/></div>
     <div className="services-layout"><section className="panel service-categories-panel"><div className="panel-heading"><div><span className="eyebrow">SERVICE DIRECTORY</span><h2>Categories</h2></div></div><div className="service-category-list">{filteredCategories.map((item) => <button key={item.name} className={`service-category-button ${selectedCategory === item.name ? "service-category-active" : ""}`} onClick={() => setSelectedCategory(item.name)}><span className="service-category-code">{item.code}</span><span className="service-category-name"><strong>{item.name}</strong><small>{item.groups.reduce((sum, group) => sum + group.items.length, 0)} deliverables</small></span><ArrowRight size={15}/></button>)}</div></section>
       <section className="panel service-details-panel"><div className="service-detail-header"><div><span className="eyebrow">PINBIRDS DIGITAL / {currentCategory.code}</span><h2>{currentCategory.name}</h2><p>{currentCategory.description}</p></div><span className="panel-tag">{currentCategory.groups.reduce((sum, group) => sum + group.items.length, 0)} ITEMS</span></div>{matchingItems.map((group) => <div className="service-group" key={group.name}><div className="service-group-heading"><span>{group.name}</span><span>{group.items.length} SERVICES</span></div><div className="service-item-grid">{group.items.map((item) => <button key={item} className={`service-item-button ${selectedServices.includes(item) ? "service-item-selected" : ""}`} onClick={() => toggleService(item)}><span className={`service-check ${selectedServices.includes(item) ? "checked" : ""}`}>{selectedServices.includes(item) ? "✓" : "+"}</span><span>{item}</span></button>)}</div></div>)}<p className="small-disclaimer">Service selections are saved in the HubSpot company property <code>services_interested</code>. This is a service catalogue; it does not create invoices or projects.</p></section></div>
@@ -1657,13 +1522,13 @@ function DealsPipeline() {
     (a, b) => Number(a.displayOrder || 0) - Number(b.displayOrder || 0),
   );
 
-  async function loadDeals({ refresh = false } = {}) {
-    if (refresh) setRefreshing(true);
-    else setLoading(true);
+  async function loadDeals({ refresh = false, quiet = false } = {}) {
+    if (refresh) { invalidate(); setRefreshing(true); }
+    else if (!quiet) setLoading(true);
     setError('');
-    setMessage('');
+    if (!quiet) setMessage('');
     try {
-      const result = await syncHubSpotDeals({ force: refresh });
+      const result = await syncHubSpotDeals();
       setDeals(result.deals);
       setPipelines(result.pipelines);
       setContacts(result.contacts || []);
@@ -1683,8 +1548,7 @@ function DealsPipeline() {
         }));
       }
       setSelectedDealId((previous) => result.deals.some((deal) => deal.id === previous) ? previous : (result.deals[0]?.id || ''));
-      setMessage(`Loaded ${result.deals.length} HubSpot deals. ${result.newlyRegistered} new Pinbirds IDs assigned.`);
-      if (result.hasMore) setMessage((previous) => `${previous} More records are available; refine the list or sync again.`);
+      if (!quiet) setMessage(`Loaded ${result.deals.length} HubSpot deals. ${result.newlyRegistered} new Pinbirds IDs assigned.` + (result.hasMore ? ' More records are available in HubSpot.' : ''));
     } catch (loadError) {
       console.error('Deals HubSpot sync failed:', loadError);
       setError(loadError instanceof Error ? loadError.message : 'Unable to load HubSpot deals.');
@@ -1694,12 +1558,7 @@ function DealsPipeline() {
     }
   }
 
-  useEffect(() => {
-    const initialLoad = Promise.resolve().then(() => loadDeals());
-    return () => { void initialLoad; };
-    // The page performs its initial data load only once.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  useSectionData(loadDeals);
 
   const filteredDeals = deals.filter((deal) => {
     const matchesPipeline = !activePipeline || String(deal.pipelineId) === String(activePipeline.id);
@@ -1746,14 +1605,8 @@ function DealsPipeline() {
         description: form.notes.trim(),
       };
       if (form.closeDate) properties.closedate = String(Date.parse(`${form.closeDate}T00:00:00.000Z`));
-      const { data, error: invokeError } = await supabase.functions.invoke('hubspot-companies', {
-        body: { action: 'createDeal', properties, companyId: form.companyId || '', contactId: form.contactId || '' },
-      });
-      if (invokeError) throw new Error(invokeError.message || 'HubSpot deal creation failed.');
-      if (!data?.success) throw new Error(data?.error || 'HubSpot deal creation failed.');
-      hubSpotDealsCache = null;
-      hubSpotDealsPromise = null;
-      await loadDeals({ refresh: true });
+      const data = await callCommandCenter('createDeal', { properties, companyId: form.companyId || '', contactId: form.contactId || '' });
+      await loadDeals({ quiet: true });
       setSelectedDealId(data.deal?.pb_id || String(data.deal?.id || ''));
       setShowForm(false);
       setForm((previous) => ({ ...previous, name: '', amount: '', closeDate: '', notes: '' }));
@@ -1772,16 +1625,7 @@ function DealsPipeline() {
     if (!deal || !newStage || String(deal.stageId) === String(newStageId)) return;
     setMessage('Updating deal stage in HubSpot…');
     try {
-      const { data, error: invokeError } = await supabase.functions.invoke('hubspot-companies', {
-        body: {
-          action: 'updateDealStage',
-          hubspotId: deal.hubspotId,
-          pipelineId: deal.pipelineId,
-          stageId: String(newStageId),
-        },
-      });
-      if (invokeError) throw new Error(invokeError.message || 'HubSpot stage update failed.');
-      if (!data?.success) throw new Error(data?.error || 'HubSpot stage update failed.');
+      await callCommandCenter('updateDealStage', { hubspotId: deal.hubspotId, pipelineId: deal.pipelineId, stageId: String(newStageId) });
       setDeals((previous) => previous.map((item) => item.id === dealId ? {
         ...item,
         stageId: String(newStage.id),
@@ -1948,8 +1792,7 @@ function mapHubSpotActivity(record, companyByHubSpotId, contactByHubSpotId, deal
   const deal = dealHubSpotId ? dealByHubSpotId.get(dealHubSpotId) : null;
   const companyHubSpotId = directCompanyHubSpotId || String(contact?.companyHubSpotId || deal?.companyHubSpotId || "");
   const company = companyHubSpotId ? companyByHubSpotId.get(companyHubSpotId) : null;
-  const rawTimestamp = Number(properties.hs_timestamp || properties.hs_createdate || record.createdAt || 0);
-  const due = Number.isFinite(rawTimestamp) && rawTimestamp > 0 ? new Date(rawTimestamp) : null;
+  const due = parseHubSpotDate(properties.hs_timestamp || properties.hs_createdate || record.createdAt);
   const typeMap = {
     TODO: "Task",
     CALL: "Call reminder",
@@ -2024,39 +1867,17 @@ function Activities() {
   };
   const [form, setForm] = useState(emptyForm);
 
-  async function loadActivities(force = false) {
-    setLoading(true);
+  async function loadActivities({ refresh = false, quiet = false } = {}) {
+    if (refresh) invalidate();
+    if (!quiet) { setLoading(true); setMessage(""); }
     setError("");
-    setMessage("");
     try {
-      const companyResult = await syncHubSpotCompanies({ force });
-      const contactResult = await syncHubSpotContacts({ force: false });
-      setCompanies(companyResult.companies || []);
-      setContacts(contactResult.contacts || []);
-
-      const records = [];
-      let cursor = null;
-      let pageCount = 0;
-      let createdIds = 0;
-      do {
-        const body = { action: "syncActivities", limit: 100 };
-        if (cursor) body.after = cursor;
-        const { data, error: invokeError } = await supabase.functions.invoke("hubspot-companies", { body });
-        if (invokeError) throw new Error(invokeError.message || "Unable to reach the HubSpot Activities integration.");
-        if (!data?.success) throw new Error(data?.error || "HubSpot Activities synchronization failed.");
-        if (Array.isArray(data.activities)) records.push(...data.activities);
-        createdIds += Number(data.newlyRegistered || 0);
-        cursor = data.paging?.next?.after || null;
-        pageCount += 1;
-      } while (cursor && pageCount < 20);
-
-      const companyByHubSpotId = new Map((companyResult.companies || []).map((item) => [String(item.hubspotId), item]));
-      const contactByHubSpotId = new Map((contactResult.contacts || []).map((item) => [String(item.hubspotId), item]));
-      const mapped = records.map((record) => mapHubSpotActivity(record, companyByHubSpotId, contactByHubSpotId));
-      mapped.sort((a, b) => (a.dueDate || "9999-12-31").localeCompare(b.dueDate || "9999-12-31"));
-      setActivities(mapped);
-      setSelectedId((current) => mapped.some((item) => item.id === current) ? current : (mapped[0]?.id || ""));
-      setMessage(`Loaded ${mapped.length} HubSpot tasks. ${createdIds} new Pinbirds activity IDs assigned.`);
+      const result = await syncHubSpotActivities();
+      setCompanies(result.companies);
+      setContacts(result.contacts);
+      setActivities(result.activities);
+      setSelectedId((current) => result.activities.some((item) => item.id === current) ? current : (result.activities[0]?.id || ""));
+      if (!quiet) setMessage(`Loaded ${result.activities.length} HubSpot tasks.`);
     } catch (loadError) {
       setError(loadError instanceof Error ? loadError.message : "Unable to load HubSpot activities.");
     } finally {
@@ -2064,9 +1885,7 @@ function Activities() {
     }
   }
 
-  useEffect(() => {
-    Promise.resolve().then(() => loadActivities(false));
-  }, []);
+  useSectionData(loadActivities);
 
   const getStatus = (activity) => {
     if (activity.status === "Completed") return "Completed";
@@ -2104,26 +1923,21 @@ function Activities() {
       const dueTimestamp = new Date(`${form.dueDate}T${form.dueTime || "09:00"}`).getTime();
       if (!Number.isFinite(dueTimestamp)) throw new Error("Enter a valid due date and time.");
       const taskType = form.type === "Call reminder" ? "CALL" : form.type === "Email reminder" ? "EMAIL" : "TODO";
-      const { data, error: invokeError } = await supabase.functions.invoke("hubspot-companies", {
-        body: {
-          action: "createActivity",
-          properties: {
-            hs_task_subject: form.title.trim(),
-            hs_task_body: form.notes.trim(),
-            hs_task_type: taskType,
-            hs_task_status: "NOT_STARTED",
-            hs_task_priority: form.priority,
-            hs_timestamp: String(dueTimestamp),
-          },
-          companyId: form.companyHubSpotId || undefined,
-          contactId: form.contactHubSpotId || undefined,
+      const data = await callCommandCenter("createActivity", {
+        properties: {
+          hs_task_subject: form.title.trim(),
+          hs_task_body: form.notes.trim(),
+          hs_task_type: taskType,
+          hs_task_status: "NOT_STARTED",
+          hs_task_priority: form.priority,
+          hs_timestamp: String(dueTimestamp),
         },
+        companyId: form.companyHubSpotId || undefined,
+        contactId: form.contactHubSpotId || undefined,
       });
-      if (invokeError) throw new Error(invokeError.message || "Unable to create the HubSpot task.");
-      if (!data?.success) throw new Error(data?.error || "HubSpot did not create the task.");
       setShowForm(false);
       setForm(emptyForm);
-      await loadActivities(true);
+      await loadActivities({ quiet: true });
       setMessage(`Created ${data.activity?.pb_id || "HubSpot task"} in HubSpot.`);
     } catch (saveError) {
       setError(saveError instanceof Error ? saveError.message : "Unable to save activity.");
@@ -2137,12 +1951,8 @@ function Activities() {
     setError("");
     setMessage("");
     try {
-      const { data, error: invokeError } = await supabase.functions.invoke("hubspot-companies", {
-        body: { action: "updateActivityStatus", hubspotId: activity.hubspotId, status: "COMPLETED" },
-      });
-      if (invokeError) throw new Error(invokeError.message || "Unable to update the HubSpot task.");
-      if (!data?.success) throw new Error(data?.error || "HubSpot did not update the task.");
-      await loadActivities(true);
+      await callCommandCenter("updateActivityStatus", { hubspotId: activity.hubspotId, status: "COMPLETED" });
+      await loadActivities({ quiet: true });
       setMessage(`${activity.pbId || activity.id} marked completed in HubSpot.`);
     } catch (updateError) {
       setError(updateError instanceof Error ? updateError.message : "Unable to complete activity.");
@@ -2167,7 +1977,7 @@ function Activities() {
           <div className="integration-subtitle">{loading ? "Synchronizing HubSpot tasks…" : `${activities.length} live HubSpot tasks loaded · Pinbirds activity IDs assigned automatically`}</div>
         </div>
         <div className="page-heading-actions">
-          <button className="button-secondary" onClick={() => loadActivities(true)} disabled={loading || saving}>Refresh / Sync</button>
+          <button className="button-secondary" onClick={() => loadActivities({ refresh: true })} disabled={loading || saving}>Refresh / Sync</button>
           <button className="button-primary" onClick={() => setShowForm(true)} disabled={loading || saving}><Plus size={16} /> Create follow-up</button>
         </div>
       </div>
@@ -2269,14 +2079,14 @@ function ClientManagement() {
   const [editing, setEditing] = useState(null);
   const blank = { companyHubSpotId: "", status: "Onboarding", services: "", monthlyRetainer: "", oneTimeFee: "", contractStart: "", contractEnd: "", renewalDate: "", paymentStatus: "Not set", accountManager: "", notes: "" };
   const [form, setForm] = useState(blank);
-  async function load() { setLoading(true); setError(""); try { const [companyResult, clientResult] = await Promise.all([syncHubSpotCompanies({ force: true }), callCommandCenter("clientList")]); setCompanies(companyResult.companies || []); setClients(clientResult.clients || []); } catch (err) { setError(err.message || "Could not load client register."); } finally { setLoading(false); } }
-  useEffect(() => { Promise.resolve().then(() => load()); }, []);
+  async function load({ quiet = false } = {}) { if (!quiet) setLoading(true); setError(""); try { const [companyResult, clientResult] = await Promise.all([syncHubSpotCompanies(), fetchClients()]); setCompanies(companyResult.companies || []); setClients(clientResult.clients || []); } catch (err) { setError(err.message || "Could not load client register."); } finally { setLoading(false); } }
+  useSectionData(load);
   const filtered = clients.filter((client) => `${client.company_name} ${client.pb_id} ${client.account_manager || ""}`.toLowerCase().includes(search.toLowerCase()) && (statusFilter === "All" || client.status === statusFilter));
   const active = clients.filter((client) => client.status === "Active");
   const monthly = active.reduce((sum, client) => sum + Number(client.monthly_retainer || 0), 0);
   function editClient(client = null) { setEditing(client); setForm(client ? { companyHubSpotId: client.hubspot_company_id, status: client.status, services: (client.services || []).join(", "), monthlyRetainer: client.monthly_retainer || "", oneTimeFee: client.one_time_fee || "", contractStart: client.contract_start || "", contractEnd: client.contract_end || "", renewalDate: client.renewal_date || "", paymentStatus: client.payment_status || "Not set", accountManager: client.account_manager || "", notes: client.notes || "" } : { ...blank }); }
-  async function save(event) { event.preventDefault(); setSaving(true); setError(""); setMessage(""); try { const company = companies.find((item) => item.hubspotId === form.companyHubSpotId); if (!company) throw new Error("Select a HubSpot company."); const payload = { ...form, companyHubSpotId: company.hubspotId, companyPbId: company.pbId, companyName: company.name, services: form.services.split(",").map((item) => item.trim()).filter(Boolean), monthlyRetainer: Number(form.monthlyRetainer) || 0, oneTimeFee: Number(form.oneTimeFee) || 0 }; await callCommandCenter("clientUpsert", payload); setMessage(`${company.name} client account saved.`); setEditing(null); setForm(blank); await load(); } catch (err) { setError(err.message || "Could not save client account."); } finally { setSaving(false); } }
-  return <div className="page-content clients-page"><div className="page-heading"><div><div className="eyebrow">SECTION 10 / ACCOUNT MANAGEMENT</div><h1>Client Management<span>.</span></h1><p>Manage active engagements, contracts, retainers and payment status.</p></div><div className="heading-actions"><button className="button-secondary" onClick={load} disabled={loading}>Refresh</button><button className="button-primary" onClick={() => editClient(null)}><Plus size={15}/> Add client</button></div></div>
+  async function save(event) { event.preventDefault(); setSaving(true); setError(""); setMessage(""); try { const company = companies.find((item) => item.hubspotId === form.companyHubSpotId); if (!company) throw new Error("Select a HubSpot company."); const payload = { ...form, companyHubSpotId: company.hubspotId, companyPbId: company.pbId, companyName: company.name, services: form.services.split(",").map((item) => item.trim()).filter(Boolean), monthlyRetainer: Number(form.monthlyRetainer) || 0, oneTimeFee: Number(form.oneTimeFee) || 0 }; await callCommandCenter("clientUpsert", payload); setMessage(`${company.name} client account saved.`); setEditing(null); setForm(blank); await load({ quiet: true }); } catch (err) { setError(err.message || "Could not save client account."); } finally { setSaving(false); } }
+  return <div className="page-content clients-page"><div className="page-heading"><div><div className="eyebrow">SECTION 10 / ACCOUNT MANAGEMENT</div><h1>Client Management<span>.</span></h1><p>Manage active engagements, contracts, retainers and payment status.</p></div><div className="heading-actions"><button className="button-secondary" onClick={() => { invalidate(); load(); }} disabled={loading}>Refresh</button><button className="button-primary" onClick={() => editClient(null)}><Plus size={15}/> Add client</button></div></div>
     {error && <div className="integration-alert" role="alert">{error}</div>}{message && <div className="integration-success" role="status">{message}</div>}
     <div className="clients-summary"><div className="business-summary-card"><span>TOTAL CLIENT ACCOUNTS</span><strong>{clients.length}</strong></div><div className="business-summary-card"><span>ACTIVE CLIENTS</span><strong>{active.length}</strong></div><div className="business-summary-card"><span>MONTHLY RETAINERS</span><strong>{formatINR(monthly)}</strong></div><div className="business-summary-card"><span>PAYMENTS PENDING</span><strong>{clients.filter((client) => client.status === "Active" && ["Pending", "Overdue", "Part-paid"].includes(client.payment_status)).length}</strong></div></div>
     <section className="panel"><div className="cc-toolbar"><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search client or account manager…"/><select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)}><option>All</option><option>Onboarding</option><option>Active</option><option>Paused</option><option>Completed</option><option>Former</option></select></div><div className="business-result-count">Showing {filtered.length} of {clients.length} client records<span>SUPABASE PERSISTED</span></div><div className="table-scroll"><table className="cc-table"><thead><tr><th>CLIENT / PINBIRDS ID</th><th>STATUS</th><th>SERVICES</th><th>MONTHLY RETAINER</th><th>PAYMENT</th><th>ACCOUNT MANAGER</th><th>RENEWAL</th><th>ACTION</th></tr></thead><tbody>{filtered.map((client) => <tr key={client.id}><td><strong>{client.company_name}</strong><small>{client.pb_id}</small></td><td>{client.status}</td><td>{(client.services || []).length}</td><td>{formatINR(client.monthly_retainer)}</td><td>{client.payment_status}</td><td>{client.account_manager || "Not assigned"}</td><td>{client.renewal_date || "—"}</td><td><button className="view-business-button" onClick={() => editClient(client)}>Edit</button></td></tr>)}{!loading && filtered.length === 0 && <tr><td colSpan="8"><div className="empty-message">No client accounts yet. Add a HubSpot company after signing a contract.</div></td></tr>}</tbody></table></div>{loading && <p className="empty-message">Loading client register…</p>}</section>
@@ -2294,19 +2104,18 @@ function TeamManagement() {
   const [message, setMessage] = useState("");
   const [search, setSearch] = useState("");
   const [form, setForm] = useState({ name: "", designation: "", department: "", responsibilities: "" });
-  async function load() { setLoading(true); setError(""); try { const result = await callCommandCenter("teamList"); setMembers(result.members || []); const selected = (result.members || []).find((item) => item.userId === selectedId) || result.members?.[0]; setSelectedId(selected?.userId || ""); if (selected) setForm({ name: selected.name || "", designation: selected.designation === "Not set" ? "" : selected.designation || "", department: selected.department || "", responsibilities: (selected.responsibilities || []).join(", ") }); } catch (err) { setError(err.message || "Could not load team directory."); } finally { setLoading(false); } }
-  // Load authenticated team records once when the directory screen opens.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  useEffect(() => { Promise.resolve().then(() => load()); }, []);
+  const unsaved = useRef(false);
+  async function load({ quiet = false } = {}) { if (!quiet) setLoading(true); setError(""); try { const result = await fetchTeam(); setMembers(result.members || []); const selected = (result.members || []).find((item) => item.userId === selectedId) || result.members?.[0]; setSelectedId(selected?.userId || ""); if (selected && !unsaved.current) setForm({ name: selected.name || "", designation: selected.designation === "Not set" ? "" : selected.designation || "", department: selected.department || "", responsibilities: (selected.responsibilities || []).join(", ") }); } catch (err) { setError(err.message || "Could not load team directory."); } finally { setLoading(false); } }
+  useSectionData(load);
   const filtered = members.filter((member) => `${member.name} ${member.email} ${member.department} ${member.accessRole}`.toLowerCase().includes(search.toLowerCase()));
   const selected = members.find((member) => member.userId === selectedId) || null;
-  function choose(member) { setSelectedId(member.userId); setForm({ name: member.name || "", designation: member.designation === "Not set" ? "" : member.designation || "", department: member.department || "", responsibilities: (member.responsibilities || []).join(", ") }); setMessage(""); }
-  async function save(event) { event.preventDefault(); if (!selected) return; setSaving(true); setError(""); setMessage(""); try { await callCommandCenter("teamUpsert", { userId: selected.userId, name: form.name, designation: form.designation, department: form.department, responsibilities: form.responsibilities.split(",").map((item) => item.trim()).filter(Boolean) }); setMessage("Team directory details saved."); await load(); } catch (err) { setError(err.message || "Could not save team details."); } finally { setSaving(false); } }
+  function choose(member) { unsaved.current = false; setSelectedId(member.userId); setForm({ name: member.name || "", designation: member.designation === "Not set" ? "" : member.designation || "", department: member.department || "", responsibilities: (member.responsibilities || []).join(", ") }); setMessage(""); }
+  async function save(event) { event.preventDefault(); if (!selected) return; setSaving(true); setError(""); setMessage(""); try { await callCommandCenter("teamUpsert", { userId: selected.userId, name: form.name, designation: form.designation, department: form.department, responsibilities: form.responsibilities.split(",").map((item) => item.trim()).filter(Boolean) }); setMessage("Team directory details saved."); unsaved.current = false; await load({ quiet: true }); } catch (err) { setError(err.message || "Could not save team details."); } finally { setSaving(false); } }
   const activeCount = members.filter((member) => member.active).length;
-  return <div className="page-content team-page"><div className="page-heading"><div><div className="eyebrow">SECTION 11 / ORGANIZATION MANAGEMENT</div><h1>Team Management<span>.</span></h1><p>Manage directory details for authenticated Pinbirds team members.</p></div><button className="button-secondary" onClick={load} disabled={loading}>Refresh directory</button></div>
+  return <div className="page-content team-page"><div className="page-heading"><div><div className="eyebrow">SECTION 11 / ORGANIZATION MANAGEMENT</div><h1>Team Management<span>.</span></h1><p>Manage directory details for authenticated Pinbirds team members.</p></div><button className="button-secondary" onClick={() => { unsaved.current = false; invalidate(); load(); }} disabled={loading}>Refresh directory</button></div>
     {error && <div className="integration-alert" role="alert">{error}</div>}{message && <div className="integration-success" role="status">{message}</div>}<div className="team-summary"><div className="business-summary-card"><span>AUTHENTICATED MEMBERS</span><strong>{members.length}</strong></div><div className="business-summary-card"><span>ACTIVE MEMBERS</span><strong>{activeCount}</strong></div><div className="business-summary-card"><span>INACTIVE MEMBERS</span><strong>{members.length - activeCount}</strong></div></div>
     <div className="cc-two-column"><section className="panel"><div className="panel-heading"><div><span className="eyebrow">SUPABASE AUTH</span><h2>Team directory</h2></div></div><div className="cc-toolbar"><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search team members…"/></div><div className="cc-member-list">{filtered.map((member) => <button key={member.userId} className={selectedId === member.userId ? "selected" : ""} onClick={() => choose(member)}><strong>{member.name}</strong><small>{member.email}</small><span>{member.accessRole} · {member.department} · {member.active ? "Active" : "Inactive"}</span></button>)}{!loading && filtered.length === 0 && <p className="empty-message">No authenticated team members found.</p>}</div></section>
-      <section className="panel"><div className="panel-heading"><div><span className="eyebrow">MEMBER PROFILE</span><h2>{selected?.name || "Select a team member"}</h2></div>{selected && <span className="panel-tag">{selected.accessRole}</span>}</div>{selected ? <><div className="cc-profile-meta"><div><span>EMAIL</span><strong>{selected.email || "Not available"}</strong></div><div><span>AUTH STATUS</span><strong>{selected.active ? "Active" : "Inactive"}</strong></div><div><span>USER ID</span><strong>{selected.userId}</strong></div></div><form onSubmit={save}><div className="business-form-grid"><label>Full name<input value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })}/></label><label>Designation<input value={form.designation} onChange={(event) => setForm({ ...form, designation: event.target.value })}/></label><label>Department<input value={form.department} onChange={(event) => setForm({ ...form, department: event.target.value })}/></label><label className="full-width-field">Responsibilities (comma separated)<textarea rows="3" value={form.responsibilities} onChange={(event) => setForm({ ...form, responsibilities: event.target.value })}/></label></div><div className="business-form-actions"><button className="button-primary" type="submit" disabled={saving}>{saving ? "Saving…" : "Save directory profile"}</button></div></form><p className="small-disclaimer">Account invitations, passwords, activation and access roles remain managed in Supabase Authentication and pb_team_members. This screen edits directory details only.</p></> : <p className="empty-message">{loading ? "Loading team…" : "No member selected."}</p>}</section></div>
+      <section className="panel"><div className="panel-heading"><div><span className="eyebrow">MEMBER PROFILE</span><h2>{selected?.name || "Select a team member"}</h2></div>{selected && <span className="panel-tag">{selected.accessRole}</span>}</div>{selected ? <><div className="cc-profile-meta"><div><span>EMAIL</span><strong>{selected.email || "Not available"}</strong></div><div><span>AUTH STATUS</span><strong>{selected.active ? "Active" : "Inactive"}</strong></div><div><span>USER ID</span><strong>{selected.userId}</strong></div></div><form onSubmit={save} onChange={() => { unsaved.current = true; }}><div className="business-form-grid"><label>Full name<input value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })}/></label><label>Designation<input value={form.designation} onChange={(event) => setForm({ ...form, designation: event.target.value })}/></label><label>Department<input value={form.department} onChange={(event) => setForm({ ...form, department: event.target.value })}/></label><label className="full-width-field">Responsibilities (comma separated)<textarea rows="3" value={form.responsibilities} onChange={(event) => setForm({ ...form, responsibilities: event.target.value })}/></label></div><div className="business-form-actions"><button className="button-primary" type="submit" disabled={saving}>{saving ? "Saving…" : "Save directory profile"}</button></div></form><p className="small-disclaimer">Account invitations, passwords, activation and access roles remain managed in Supabase Authentication and pb_team_members. This screen edits directory details only.</p></> : <p className="empty-message">{loading ? "Loading team…" : "No member selected."}</p>}</section></div>
   </div>;
 }
 
@@ -2316,15 +2125,16 @@ function Reports() {
   const [refreshing, setRefreshing] = useState(false);
   const [errors, setErrors] = useState([]);
   const [activeReport, setActiveReport] = useState("Overview");
-  async function load(force = false) {
-    if (force) setRefreshing(true); else setLoading(true);
-    const results = await Promise.allSettled([syncHubSpotCompanies({ force }), syncHubSpotContacts({ force }), syncHubSpotDeals({ force }), syncHubSpotActivities({ force }), callCommandCenter("clientList")]);
-    const next = { companies: [], contacts: [], deals: [], activities: [], clients: [] }; const nextErrors = [];
+  async function load({ quiet = false, refresh = false } = {}) {
+    if (refresh) { invalidate(); setRefreshing(true); }
+    else if (!quiet) setLoading(true);
+    const results = await Promise.allSettled([syncHubSpotCompanies(), syncHubSpotContacts(), syncHubSpotDeals(), syncHubSpotActivities(), fetchClients()]);
+    const next = {}; const nextErrors = [];
     const keys = ["companies", "contacts", "deals", "activities", "clients"];
-    results.forEach((result, index) => { if (result.status === "rejected") nextErrors.push(`${keys[index]}: ${result.reason?.message || "unavailable"}`); else { const value = result.value; next[keys[index]] = index === 4 ? (value.clients || []) : (value[keys[index]] || []); } });
-    setData(next); setErrors(nextErrors); setLoading(false); setRefreshing(false);
+    results.forEach((result, index) => { const key = keys[index]; if (result.status === "rejected") nextErrors.push(`${key}: ${result.reason?.message || "unavailable"}`); else next[key] = result.value[key] || []; });
+    setData((previous) => ({ ...previous, ...next })); setErrors(nextErrors); setLoading(false); setRefreshing(false);
   }
-  useEffect(() => { Promise.resolve().then(() => load()); }, []);
+  useSectionData(load);
   const openDeals = data.deals.filter((deal) => !deal.stageClosed && !["Closed Won", "Closed Lost"].includes(deal.stage));
   const wonDeals = data.deals.filter((deal) => deal.stageClosed && /won/i.test(deal.stage));
   const activeClients = data.clients.filter((client) => client.status === "Active");
@@ -2341,7 +2151,7 @@ function Reports() {
     const url = URL.createObjectURL(new Blob(["\uFEFF" + csv], { type: "text/csv;charset=utf-8;" })); const link = document.createElement("a"); link.href = url; link.download = `pinbirds-${activeReport.toLowerCase()}-report.csv`; link.click(); URL.revokeObjectURL(url);
   }
   const tabs = ["Overview", "Sales", "Clients", "Activities"];
-  return <div className="page-content reports-page"><div className="page-heading"><div><div className="eyebrow">SECTION 12 / BUSINESS ANALYTICS</div><h1>Reports & Analytics<span>.</span></h1><p>Analytics calculated from live HubSpot CRM and Pinbirds client records.</p></div><div className="heading-actions"><button className="button-secondary" onClick={() => load(true)} disabled={loading || refreshing}>{refreshing ? "Refreshing…" : "Refresh reports"}</button><button className="button-primary" onClick={exportCSV}>Export CSV</button></div></div>
+  return <div className="page-content reports-page"><div className="page-heading"><div><div className="eyebrow">SECTION 12 / BUSINESS ANALYTICS</div><h1>Reports & Analytics<span>.</span></h1><p>Analytics calculated from live HubSpot CRM and Pinbirds client records.</p></div><div className="heading-actions"><button className="button-secondary" onClick={() => load({ refresh: true })} disabled={loading || refreshing}>{refreshing ? "Refreshing…" : "Refresh reports"}</button><button className="button-primary" onClick={exportCSV}>Export CSV</button></div></div>
     {errors.length > 0 && <div className="integration-alert" role="alert">Some report sources could not load: {errors.join(" · ")}</div>}<div className="report-tabs">{tabs.map((tab) => <button key={tab} className={activeReport === tab ? "report-tab-active" : ""} onClick={() => setActiveReport(tab)}>{tab}</button>)}</div>
     {activeReport === "Overview" && <><div className="report-kpi-grid"><div className="report-kpi"><span>BUSINESSES</span><strong>{loading ? "—" : data.companies.length}</strong><small>HubSpot companies</small></div><div className="report-kpi"><span>CONTACTS</span><strong>{loading ? "—" : data.contacts.length}</strong><small>HubSpot contacts</small></div><div className="report-kpi"><span>OPEN PIPELINE</span><strong>{loading ? "—" : formatINR(openDeals.reduce((sum, deal) => sum + Number(deal.amount || 0), 0))}</strong><small>{openDeals.length} open deals</small></div><div className="report-kpi"><span>ACTIVE RETAINERS</span><strong>{loading ? "—" : formatINR(monthlyRetainers)}</strong><small>{activeClients.length} active client accounts</small></div></div><div className="reports-grid"><section className="panel report-panel"><div className="panel-heading"><div><span className="eyebrow">MARKET DISTRIBUTION</span><h2>Companies by industry</h2></div></div><div className="report-bars">{industryCounts.map(([name, count]) => <div className="report-bar-row" key={name}><div className="report-bar-label"><span>{name}</span><strong>{count}</strong></div><div className="report-bar-track"><div className="report-bar-fill" style={{ width: `${count / Math.max(data.companies.length, 1) * 100}%` }}/></div></div>)}</div>{industryCounts.length === 0 && <p className="empty-message">No company data.</p>}</section><section className="panel report-panel"><div className="panel-heading"><div><span className="eyebrow">SALES PIPELINE</span><h2>Deals by stage</h2></div></div><div className="report-bars">{stageCounts.map(([name, count]) => <div className="report-bar-row" key={name}><div className="report-bar-label"><span>{name}</span><strong>{count}</strong></div><div className="report-bar-track"><div className="report-bar-fill" style={{ width: `${count / Math.max(data.deals.length, 1) * 100}%` }}/></div></div>)}</div>{stageCounts.length === 0 && <p className="empty-message">No deal data.</p>}</section></div></>}
     {activeReport === "Sales" && <section className="panel"><div className="panel-heading"><div><span className="eyebrow">HUBSPOT DEALS</span><h2>{data.deals.length} deals · {wonDeals.length} won</h2></div></div><div className="table-scroll"><table className="cc-table"><thead><tr><th>DEAL</th><th>PINBIRDS ID</th><th>COMPANY</th><th>STAGE</th><th>AMOUNT</th></tr></thead><tbody>{data.deals.map((d) => <tr key={d.hubspotId}><td>{d.name}</td><td>{d.pbId}</td><td>{d.companyName}</td><td>{d.stage}</td><td>{formatINR(d.amount)}</td></tr>)}</tbody></table></div></section>}
@@ -2803,9 +2613,46 @@ function SettingsPage() {
   );
 }
 
+const sections = {
+  "Dashboard": Dashboard,
+  "Calling Workspace": CallingWorkspace,
+  "Businesses": Businesses,
+  "Contacts": Contacts,
+  "Social Intelligence": SocialIntelligence,
+  "Industry Intelligence": IndustryIntelligence,
+  "Services": Services,
+  "Deals & Sales Pipeline": DealsPipeline,
+  "Activities & Follow-ups": Activities,
+  "Client Management": ClientManagement,
+  "Team Management": TeamManagement,
+  "Reports": Reports,
+  "Settings": SettingsPage,
+};
+
+const sectionHash = (name) => "#/" + name.toLowerCase().replace(/[^a-z]+/g, "-");
+const sectionFromHash = () => Object.keys(sections).find((name) => sectionHash(name) === window.location.hash) || "Dashboard";
+const goTo = (name) => { window.location.hash = sectionHash(name); };
+
 function App() {
-  const [activePage, setActivePage] = useState("Dashboard");
+  const { profile, signOut } = useContext(SessionContext);
+  const [nav, setNav] = useState(() => ({ page: sectionFromHash(), visited: [sectionFromHash()] }));
   const [search, setSearch] = useState("");
+  const scrollByPage = useRef({});
+  const currentPage = useRef(nav.page);
+  const activePage = nav.page;
+
+  useEffect(() => {
+    function onHashChange() {
+      scrollByPage.current[currentPage.current] = window.scrollY;
+      const page = sectionFromHash();
+      currentPage.current = page;
+      setNav((previous) => ({ page, visited: previous.visited.includes(page) ? previous.visited : [...previous.visited, page] }));
+    }
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, []);
+
+  useLayoutEffect(() => { window.scrollTo(0, scrollByPage.current[activePage] || 0); }, [activePage]);
 
   return (
     <div className="app-shell">
@@ -2828,7 +2675,7 @@ function App() {
               <button
                 key={item.name}
                 className={`nav-item ${activePage === item.name ? "active" : ""}`}
-                onClick={() => setActivePage(item.name)}
+                onClick={() => goTo(item.name)}
               >
                 <span className="nav-number">{String(index + 1).padStart(2, "0")}</span>
                 <Icon size={17} strokeWidth={1.8} />
@@ -2837,7 +2684,7 @@ function App() {
             );
           })}
           <div className="nav-bottom">
-            <button className={`nav-item ${activePage === "Settings" ? "active" : ""}`} onClick={() => setActivePage("Settings")}>
+            <button className={`nav-item ${activePage === "Settings" ? "active" : ""}`} onClick={() => goTo("Settings")}>
               <Settings size={17} />
               <span>Settings</span>
             </button>
@@ -2845,12 +2692,12 @@ function App() {
         </nav>
 
         <div className="sidebar-footer">
-          <div className="avatar">V</div>
+          <div className="avatar">{(profile?.full_name || "?").charAt(0).toUpperCase()}</div>
           <div>
-            <strong>Vedant</strong>
-            <span>Administrator</span>
+            <strong>{profile?.full_name || "Team member"}</strong>
+            <span>{displayHubSpotValue(profile?.role, "Team")}</span>
           </div>
-          <span className="online-dot" />
+          <button type="button" className="sign-out" onClick={signOut}>Sign out</button>
         </div>
       </aside>
 
@@ -2868,11 +2715,6 @@ function App() {
 
           <div className="topbar-right">
             <span className="system-date">{new Intl.DateTimeFormat("en-IN", { day: "2-digit", month: "short", year: "numeric", timeZone: "Asia/Kolkata" }).format(new Date())} · IST</span>
-            <button className="icon-button" aria-label="Notifications"><Bell size={18} /></button>
-            <div className="user-chip">
-              <div className="avatar small">V</div>
-              <div><strong>Vedant</strong><span>Founder</span></div>
-            </div>
           </div>
         </header>
 
@@ -2881,45 +2723,14 @@ function App() {
           <span>Companies, Contacts, Deals and Tasks sync with HubSpot. Client operations and team directory data persist in Supabase. Instagram public-profile sync requires Meta app credentials; private client insights require client authorization.</span>
         </div>
 
-        {activePage === "Dashboard" ? (
-  <Dashboard />
-) : activePage === "Calling Workspace" ? (
-  <CallingWorkspace />
-) : activePage === "Businesses" ? (
-  <Businesses />
-) : activePage === "Contacts" ? (
-  <Contacts />
-) : activePage === "Social Intelligence" ? (
-  <SocialIntelligence />
-) : activePage === "Industry Intelligence" ? (
-  <IndustryIntelligence />
-) : activePage === "Services" ? (
-  <Services />
-) : activePage === "Deals & Sales Pipeline" ? (
-  <DealsPipeline />
-) : activePage === "Activities & Follow-ups" ? (
-  <Activities />
-) : activePage === "Client Management" ? (
-  <ClientManagement />
-) : activePage === "Team Management" ? (
-  <TeamManagement />
-) : activePage === "Reports" ? (
-  <Reports />
-) : activePage === "Settings" ? (
-  <SettingsPage />
-) : (
-  <div className="page-content placeholder-page">
-    <span className="eyebrow">PINBIRDS COMMAND CENTER</span>
-    <h1>{activePage}<span>.</span></h1>
-    <p>This section is being developed.</p>
-    <button
-      className="button-primary"
-      onClick={() => setActivePage("Dashboard")}
-    >
-      Return to dashboard
-    </button>
-  </div>
-)}
+        {nav.visited.map((name) => {
+          const Section = sections[name];
+          return (
+            <SectionContext.Provider key={name} value={{ active: name === activePage, target: null }}>
+              <div hidden={name !== activePage}><Section /></div>
+            </SectionContext.Provider>
+          );
+        })}
       </main>
     </div>
   );

@@ -5864,3 +5864,5 @@ textarea::placeholder {
     min-width: 620px;
   }
 }
+
+.sign-out { margin-left: auto; background: transparent; border: 1px solid #55554d; color: #f5f4ed; padding: 6px 10px; font-size: 12px; }

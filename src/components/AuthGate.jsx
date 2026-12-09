@@ -1,6 +1,8 @@
 
 import { useEffect, useState } from "react";
 import { supabase } from "../lib/supabaseClient";
+import { invalidate } from "../lib/cache";
+import { SessionContext } from "../lib/contexts";
 import "./AuthGate.css";
 
 export default function AuthGate({ children }) {
@@ -8,7 +10,6 @@ export default function AuthGate({ children }) {
   const [profile, setProfile] = useState(null);
 
   const [authLoading, setAuthLoading] = useState(true);
-  const [profileLoading, setProfileLoading] = useState(false);
 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -43,7 +44,8 @@ const [resetMessage, setResetMessage] = useState("");
   if (!newSession) {
     setProfile(null);
     setAccessError("");
-    setProfileLoading(false);
+    // Never leave one person's CRM data in memory for the next sign-in.
+    invalidate();
   }
 });
 
@@ -64,25 +66,22 @@ const [resetMessage, setResetMessage] = useState("");
     };
   }, []);
 
-  // 2. Check whether the authenticated user is an active team member
+  // 2. Check whether the authenticated user is an active team member.
+  // Keyed on the user ID, not the session object: Supabase sends a new session
+  // object every time the browser tab regains focus, and that must not rebuild the app.
+  const userId = session?.user?.id;
+
   useEffect(() => {
+    if (!userId) return undefined;
     let active = true;
 
-    if (!session) {
-      return () => {
-        active = false;
-      };
-    }
-
     async function loadTeamProfile() {
-      setProfileLoading(true);
-      setProfile(null);
       setAccessError("");
 
       const { data, error } = await supabase
         .from("pb_team_members")
         .select("user_id, full_name, role, department, is_active")
-        .eq("user_id", session.user.id)
+        .eq("user_id", userId)
         .maybeSingle();
 
       if (!active) return;
@@ -98,8 +97,6 @@ const [resetMessage, setResetMessage] = useState("");
       } else {
         setProfile(data);
       }
-
-      setProfileLoading(false);
     }
 
     loadTeamProfile();
@@ -107,7 +104,7 @@ const [resetMessage, setResetMessage] = useState("");
     return () => {
       active = false;
     };
-  }, [session]);
+  }, [userId]);
 
   // 3. Login
   async function handleLogin(event) {
@@ -268,7 +265,9 @@ async function handleSetPassword(event) {
   );
 }
 
-if (session && profileLoading) {
+const member = profile && profile.user_id === userId ? profile : null;
+
+if (session && !member && !accessError) {
   return (
     <div className="auth-screen">
       <div className="auth-loading">
@@ -280,7 +279,7 @@ if (session && profileLoading) {
   );
 }
   // 6. Unauthorized user
-  if (session && !profile) {
+  if (session && !member) {
     return (
       <div className="auth-screen">
         <div className="auth-card">
@@ -380,19 +379,8 @@ if (session && profileLoading) {
 
   // 8. Authorized user
   return (
-    <>
-      <div className="auth-user-bar">
-        <span>
-          Signed in as <strong>{profile.full_name}</strong>
-          <small>{profile.role} · {profile.department || "Team"}</small>
-        </span>
-
-        <button onClick={handleLogout}>
-          Sign out
-        </button>
-      </div>
-
+    <SessionContext.Provider value={{ profile: member, signOut: handleLogout }}>
       {children}
-    </>
+    </SessionContext.Provider>
   );
 }
