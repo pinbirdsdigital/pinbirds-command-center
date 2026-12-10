@@ -16,6 +16,8 @@ export default function AuthGate({ children }) {
 
   const [error, setError] = useState("");
   const [accessError, setAccessError] = useState("");
+  const [accessCanRetry, setAccessCanRetry] = useState(false);
+  const [profileAttempt, setProfileAttempt] = useState(0);
   const [submitting, setSubmitting] = useState(false);
 
   const [passwordSetup, setPasswordSetup] = useState(() => {
@@ -74,9 +76,12 @@ const [resetMessage, setResetMessage] = useState("");
   useEffect(() => {
     if (!userId) return undefined;
     let active = true;
+    // Whoever signs in next must never see the previous person's cached CRM data.
+    invalidate();
 
     async function loadTeamProfile() {
       setAccessError("");
+      setAccessCanRetry(false);
 
       const { data, error } = await supabase
         .from("pb_team_members")
@@ -88,6 +93,7 @@ const [resetMessage, setResetMessage] = useState("");
 
       if (error) {
         setAccessError("Unable to verify your team profile: " + error.message);
+        setAccessCanRetry(true);
       } else if (!data) {
         setAccessError(
           "Your account is authenticated, but it is not registered in the Pinbirds team."
@@ -104,7 +110,7 @@ const [resetMessage, setResetMessage] = useState("");
     return () => {
       active = false;
     };
-  }, [userId]);
+  }, [userId, profileAttempt]);
 
   // 3. Login
   async function handleLogin(event) {
@@ -209,7 +215,7 @@ async function handleSetPassword(event) {
         <div className="auth-loading">
           <div className="auth-logo">P</div>
           <div className="auth-loader"></div>
-          <p>INITIALIZING COMMAND CENTER</p>
+          <p>Opening Command Center…</p>
         </div>
       </div>
     );
@@ -222,7 +228,7 @@ async function handleSetPassword(event) {
         <div className="auth-logo">P</div>
 
         <span className="auth-eyebrow">
-          ACCOUNT SETUP
+          Account setup
         </span>
 
         <h1>Create password<span>.</span></h1>
@@ -273,7 +279,7 @@ if (session && !member && !accessError) {
       <div className="auth-loading">
         <div className="auth-logo">P</div>
         <div className="auth-loader"></div>
-        <p>INITIALIZING COMMAND CENTER</p>
+        <p>Opening Command Center…</p>
       </div>
     </div>
   );
@@ -284,12 +290,21 @@ if (session && !member && !accessError) {
       <div className="auth-screen">
         <div className="auth-card">
           <div className="auth-logo">P</div>
-          <span className="auth-eyebrow">ACCESS CONTROL</span>
+          <span className="auth-eyebrow">Access control</span>
           <h1>Access restricted<span>.</span></h1>
           <p className="auth-description">{accessError}</p>
 
+          {accessCanRetry && (
+            <button
+              className="auth-button"
+              onClick={() => setProfileAttempt((attempt) => attempt + 1)}
+            >
+              Try again
+            </button>
+          )}
+
           <button
-            className="auth-button"
+            className={accessCanRetry ? "auth-button auth-button-secondary" : "auth-button"}
             onClick={handleLogout}
           >
             Sign out
@@ -307,7 +322,7 @@ if (session && !member && !accessError) {
           <div className="auth-logo">P</div>
 
           <span className="auth-eyebrow">
-            PINBIRDS DIGITAL / INTERNAL
+            Pinbirds Digital team
           </span>
 
           <h1>Command Center<span>.</span></h1>
@@ -370,7 +385,7 @@ if (session && !member && !accessError) {
           </form>
 
           <div className="auth-footer">
-            AUTHORIZED PERSONNEL ONLY
+            For authorized team members only
           </div>
         </div>
       </div>

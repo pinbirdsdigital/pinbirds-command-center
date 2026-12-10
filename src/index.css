@@ -3,7 +3,7 @@
 :root {
   font-family: 'DM Sans', Arial, sans-serif;
   color: #171813;
-  background: #f4f3ec;
+  background: #f4f4f0;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
@@ -20,7 +20,6 @@
 html {
   min-width: 320px;
   min-height: 100%;
-  scroll-behavior: smooth;
   text-size-adjust: 100%;
 }
 
@@ -28,7 +27,7 @@ body {
   min-width: 320px;
   min-height: 100vh;
   margin: 0;
-  background: #f4f3ec;
+  background: #f4f4f0;
 }
 
 button,
@@ -46,7 +45,7 @@ button:focus-visible,
 input:focus-visible,
 select:focus-visible,
 textarea:focus-visible {
-  outline: 3px solid rgba(214, 195, 0, 0.38);
+  outline: 3px solid #a89700;
   outline-offset: 2px;
 }
 
